@@ -11,7 +11,12 @@ wheels/
 
 # Local secrets + tokens
 .secrets/
+credentials.json
+token.json
 
 # Trace logs
 traces/
 *.jsonl
+
+# Local env
+.env
