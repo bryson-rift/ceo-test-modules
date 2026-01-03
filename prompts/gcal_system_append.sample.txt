@@ -1,5 +1,6 @@
 # Optional system prompt appendix for `ceo gcal`.
-# Copy and customize (and point the CLI at it with `--system-append prompts/gcal_system_append.txt`).
+# This repo ships with a default appendix at `prompts/gcal_system_append.txt`.
+# Use this sample as a starting point for alternate profiles (and point the CLI at it with `--system-append ...`).
 #
 # Keep this concise and factual. This content is appended to the built-in calendar assistant system prompt.
 
@@ -25,4 +26,3 @@ Default meeting location: Google Meet unless specified otherwise.
 [Safety]
 - For write actions, restate the exact event(s) and time(s) you will change and ask for confirmation.
 - For bulk cancellations, show a short list and ask for confirmation.
-

@@ -19,11 +19,33 @@ Google Calendar (v0) CLI + Claude tool-use template for deterministic, traceable
 - Ask (LLM): `uv run ceo gcal --trace ./traces/gcal.jsonl ask "what does my calendar look like for tomorrow?"`
 - Pretty output for humans (default in TTY): `uv run ceo gcal ask "what does my calendar look like for tomorrow?"`
 - Indented JSON: `uv run ceo gcal --format json --json-indent 2 ask "do i have any meetings tomorrow?"`
-- Append CEO/company preferences: `uv run ceo gcal --system-append prompts/gcal_system_append.txt ask "schedule a 30 minute meeting next week"`
+- If you want the agent to resolve people from "Other contacts" too (auto-saved recipients), keep the default `--people-other-contacts` enabled; to disable: `uv run ceo gcal --no-people-other-contacts ask "..."` (may require deleting `token.json` when changing scopes).
+- Default CEO/company preferences: `prompts/gcal_system_append.txt` is appended automatically (if present).
+- Override preferences: `uv run ceo gcal --system-append prompts/gcal_system_append.sample.txt ask "schedule a 30 minute meeting next week"`
+- Baseline testing (no appendix): `uv run ceo gcal --no-system-append ask "do i have any meetings tomorrow?"`
 - Persist follow-ups (same session across multiple `ask` runs):
   - `uv run ceo gcal --session default ask "create a meeting after test meeting 1 tomorrow called test meeting 2"`
   - `uv run ceo gcal --session default ask "30 minutes"`
   - Reset: `uv run ceo gcal --session default --session-reset ask "hi"`
+
+**People / Contacts (deterministic)**
+These commands let you validate the Google People API and local cache without involving the LLM.
+- Status (no network): `uv run ceo people status`
+- Sync Google "Contacts" (a.k.a. "My Contacts") into local cache: `uv run ceo people sync --trace ./traces/people_sync.jsonl`
+- Sync Google "Other contacts" too (often the large list you see in the UI; requires extra scope + re-consent): `uv run ceo people sync --reset --include-other-contacts --max-pages 20 --page-size 200 --trace ./traces/people_sync.jsonl`
+- Search contacts: `uv run ceo people search "Don Mennie" --format pretty`
+- Ingest recent calendar attendees into signals (last seen): `uv run ceo people ingest-calendar --lookback-days 90 --calendar-id primary`
+- Segment summary (virtual groups): `uv run ceo people segments summary --domain carbonrobotics.com`
+- Segment summary as JSON: `uv run ceo people segments summary --domain carbonrobotics.com --format json --json-indent 2`
+- Segment members: `uv run ceo people segments members carbon_employees --domain carbonrobotics.com --limit 50`
+- Segment members as JSON: `uv run ceo people segments members recency_0_30d --limit 5 --format json`
+
+Notes:
+- The People cache is stored at `./.secrets/<profile>/people.json` by default.
+- If you previously consented without `contacts.other.readonly`, add that scope by deleting your token and re-running sync:
+  - `rm .secrets/<profile>/token.json` then re-run `uv run ceo people sync --include-other-contacts ...`
+- `ceo people ...` defaults to including Calendar scope too so the same `token.json` works for both Calendar + People.
+  - If you want People-only consent, use `--no-include-calendar-scope` (you may need to re-consent later for Calendar).
 
 If you prefer activating the venv:
 - `source .venv/bin/activate` then run `ceo ...`

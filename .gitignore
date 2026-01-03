@@ -9,6 +9,10 @@ wheels/
 # Virtual environments
 .venv
 
+# Local caches
+.uv-cache/
+.pytest_cache/
+
 # Local secrets + tokens
 .secrets/
 credentials.json
