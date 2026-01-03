@@ -18,17 +18,25 @@ from ceo_test_modules.util.env import load_dotenv
 
 load_dotenv()
 
-from ceo_test_modules.claude.client import ClaudeMessagesClient, ClaudeSettings, run_turn
+from ceo_test_modules.gcal_agent.prompt import append_system_prompt, build_base_system_prompt
+from ceo_test_modules.gcal_agent.runner import GcalAgentRuntimeConfig, run_gcal_agent_turn
 from ceo_test_modules.gcal.auth import load_credentials
 from ceo_test_modules.gcal.api import GCalClient
-from ceo_test_modules.gcal.tools import ToolRuntime
+from ceo_test_modules.people.api import PeopleClient
+from ceo_test_modules.people.segments import segment_members, segment_summary
+from ceo_test_modules.people.store import PeopleStore
 from ceo_test_modules.util.session import ConversationState, load_conversation_state, save_conversation_state
+from ceo_test_modules.util.time import iso_to_utc_z
 from ceo_test_modules.util.trace import JsonlTraceWriter, now_epoch_ms
 
 
 app = typer.Typer(no_args_is_help=True)
 gcal_app = typer.Typer(no_args_is_help=True)
 app.add_typer(gcal_app, name="gcal")
+people_app = typer.Typer(no_args_is_help=True)
+app.add_typer(people_app, name="people")
+people_segments_app = typer.Typer(no_args_is_help=True)
+people_app.add_typer(people_segments_app, name="segments")
 
 
 ConsoleErr = Console(stderr=True)
@@ -134,12 +142,24 @@ def _render_pretty(payload: dict[str, Any]) -> None:
     ok = payload.get("ok")
     tz = payload.get("time_zone")
     assistant = payload.get("assistant_text")
+    errors = payload.get("errors") or []
 
     header = Table(show_header=False, box=None)
     header.add_row("ok", str(ok))
     header.add_row("intent", str(intent))
     header.add_row("time_zone", str(tz))
     console.print(header)
+
+    if isinstance(errors, list) and errors:
+        console.print()
+        table = Table(title="Errors")
+        table.add_column("Type")
+        table.add_column("Message")
+        for e in errors:
+            if not isinstance(e, dict):
+                continue
+            table.add_row(str(e.get("type") or "error"), str(e.get("message") or ""))
+        console.print(table)
 
     if isinstance(assistant, str) and assistant.strip():
         console.print()
@@ -148,6 +168,46 @@ def _render_pretty(payload: dict[str, Any]) -> None:
     data = payload.get("data") or {}
     if not isinstance(data, dict):
         return
+
+    people_status = data.get("people_status")
+    if isinstance(people_status, dict) and people_status:
+        console.print()
+        table = Table(title="People Store")
+        table.add_column("Path")
+        table.add_column("Total")
+        table.add_column("Latest Updated")
+        table.add_column("Sources")
+        sources_count = people_status.get("sources_count")
+        sources_s = ""
+        if isinstance(sources_count, dict):
+            parts: list[str] = []
+            for k in sorted(sources_count.keys()):
+                v = sources_count.get(k)
+                if isinstance(k, str) and k and isinstance(v, int):
+                    parts.append(f"{k}={v}")
+            sources_s = ",".join(parts)
+        table.add_row(
+            str(people_status.get("path") or ""),
+            str(people_status.get("total") or 0),
+            str(people_status.get("latest_updated_at") or ""),
+            sources_s,
+        )
+        console.print(table)
+
+    people_matches = data.get("people_matches") or []
+    if isinstance(people_matches, list) and people_matches:
+        console.print()
+        table = Table(title="People Matches")
+        table.add_column("Name")
+        table.add_column("Email")
+        table.add_column("Sources")
+        for p in people_matches:
+            if not isinstance(p, dict):
+                continue
+            sources = p.get("sources")
+            sources_s = ",".join([s for s in sources if isinstance(s, str)]) if isinstance(sources, list) else ""
+            table.add_row(str(p.get("display_name") or ""), str(p.get("email") or ""), sources_s)
+        console.print(table)
 
     events = data.get("events") or []
     if isinstance(events, list) and events:
@@ -184,6 +244,54 @@ def _render_pretty(payload: dict[str, Any]) -> None:
             table.add_row(str(s.get("start") or ""), str(s.get("end") or ""))
         console.print(table)
 
+    unavailable = data.get("unavailable_calendars") or []
+    if isinstance(unavailable, list) and unavailable:
+        console.print()
+        table = Table(title="Unavailable Calendars")
+        table.add_column("Id")
+        table.add_column("Error")
+        for u in unavailable:
+            if not isinstance(u, dict):
+                continue
+            err = u.get("error")
+            msg = err.get("message") if isinstance(err, dict) else ""
+            table.add_row(str(u.get("id") or ""), str(msg or ""))
+        console.print(table)
+
+    conflicts = data.get("conflicts") or []
+    if isinstance(conflicts, list) and conflicts:
+        console.print()
+        table = Table(title="Conflicts")
+        table.add_column("Start")
+        table.add_column("End")
+        table.add_column("Summary")
+        table.add_column("Status")
+        for e in conflicts:
+            if not isinstance(e, dict):
+                continue
+            table.add_row(
+                str(e.get("start") or ""),
+                str(e.get("end") or ""),
+                str(e.get("summary") or ""),
+                str(e.get("status") or ""),
+            )
+        console.print(table)
+
+    batch_create = data.get("batch_create")
+    if isinstance(batch_create, dict) and isinstance(batch_create.get("summary"), dict):
+        console.print()
+        console.print(f"Batch create: {batch_create['summary']}")
+
+    batch_patch = data.get("batch_patch")
+    if isinstance(batch_patch, dict) and isinstance(batch_patch.get("summary"), dict):
+        console.print()
+        console.print(f"Batch patch: {batch_patch['summary']}")
+
+    batch_delete = data.get("batch_delete")
+    if isinstance(batch_delete, dict) and isinstance(batch_delete.get("summary"), dict):
+        console.print()
+        console.print(f"Batch delete: {batch_delete['summary']}")
+
     turn_control = data.get("turn_control")
     if isinstance(turn_control, dict):
         if turn_control.get("state") == "needs_input" and isinstance(turn_control.get("follow_up_question"), str):
@@ -191,13 +299,185 @@ def _render_pretty(payload: dict[str, Any]) -> None:
             console.print(f"Follow-up needed: {turn_control['follow_up_question']}")
 
 
+def _emit_people(format: str, payload: dict[str, Any], *, json_indent: int = 0) -> None:
+    if format == "json":
+        if json_indent and json_indent > 0:
+            typer.echo(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=json_indent))
+        else:
+            typer.echo(_safe_json(payload))
+        return
+    if format == "pretty":
+        _render_pretty_people(payload)
+        return
+    raise typer.BadParameter("--format must be one of: json, pretty")
+
+
+def _render_pretty_people(payload: dict[str, Any]) -> None:
+    console = Console()
+    ok = payload.get("ok")
+    command = payload.get("command")
+    errors = payload.get("errors") or []
+    data = payload.get("data") or {}
+
+    header = Table(show_header=False, box=None)
+    header.add_row("ok", str(ok))
+    header.add_row("command", str(command))
+    console.print(header)
+
+    if isinstance(errors, list) and errors:
+        console.print()
+        table = Table(title="Errors")
+        table.add_column("Type")
+        table.add_column("Message")
+        for e in errors:
+            if not isinstance(e, dict):
+                continue
+            table.add_row(str(e.get("type") or "error"), str(e.get("message") or ""))
+        console.print(table)
+
+    if not isinstance(data, dict):
+        return
+
+    stats = data.get("stats")
+    if isinstance(stats, dict):
+        console.print()
+        table = Table(title="People Store")
+        table.add_column("Path")
+        table.add_column("Total")
+        table.add_column("Latest Updated")
+        table.add_column("Sources")
+        sources_count = stats.get("sources_count")
+        sources_s = ""
+        if isinstance(sources_count, dict):
+            parts: list[str] = []
+            for k in sorted(sources_count.keys()):
+                v = sources_count.get(k)
+                if isinstance(k, str) and k and isinstance(v, int):
+                    parts.append(f"{k}={v}")
+            sources_s = ",".join(parts)
+        table.add_row(
+            str(stats.get("path") or ""),
+            str(stats.get("total") or 0),
+            str(stats.get("latest_updated_at") or ""),
+            sources_s,
+        )
+        console.print(table)
+
+    # Command-specific summaries (pretty mode)
+    if isinstance(data, dict):
+        if command == "people_sync":
+            synced_contacts = data.get("synced_contacts")
+            synced_other = data.get("synced_other_contacts")
+            pages_contacts = data.get("pages_contacts")
+            pages_other = data.get("pages_other_contacts")
+            if any(v is not None for v in (synced_contacts, synced_other, pages_contacts, pages_other)):
+                console.print()
+                t = Table(title="Sync Summary")
+                t.add_column("Field")
+                t.add_column("Value")
+                t.add_row("synced_contacts", str(synced_contacts or 0))
+                t.add_row("pages_contacts", str(pages_contacts or 0))
+                t.add_row("synced_other_contacts", str(synced_other or 0))
+                t.add_row("pages_other_contacts", str(pages_other or 0))
+                console.print(t)
+
+        if command == "people_ingest_calendar":
+            console.print()
+            t = Table(title="Calendar Ingest")
+            t.add_column("Field")
+            t.add_column("Value")
+            for k in (
+                "calendar_id",
+                "time_zone",
+                "lookback_days",
+                "time_min_rfc3339",
+                "time_max_rfc3339",
+                "pages",
+                "events_scanned",
+                "unique_emails_seen",
+            ):
+                if k in data:
+                    t.add_row(k, str(data.get(k) or ""))
+            console.print(t)
+
+        if command == "people_segments_summary":
+            segments = data.get("segments")
+            if isinstance(segments, dict):
+                console.print()
+                t = Table(title="Segments Summary")
+                t.add_column("Segment")
+                t.add_column("Count")
+                for k in sorted(segments.keys()):
+                    v = segments.get(k)
+                    if isinstance(k, str) and isinstance(v, int):
+                        t.add_row(k, str(v))
+                console.print(t)
+
+        if command == "people_segments_members":
+            members = data.get("members")
+            if isinstance(members, list):
+                console.print()
+                t = Table(title=f"Segment Members: {data.get('segment')}")
+                t.add_column("Name")
+                t.add_column("Email")
+                t.add_column("Sources")
+                t.add_column("Last Calendar Seen")
+                t.add_column("Next Calendar Event")
+                for p in members:
+                    if not isinstance(p, dict):
+                        continue
+                    sources = p.get("sources")
+                    sources_s = ",".join([s for s in sources if isinstance(s, str)]) if isinstance(sources, list) else ""
+                    t.add_row(
+                        str(p.get("display_name") or ""),
+                        str(p.get("email") or ""),
+                        sources_s,
+                        str(p.get("last_calendar_seen_at") or ""),
+                        str(p.get("next_calendar_event_at") or ""),
+                    )
+                console.print(t)
+
+    matches = data.get("matches") or []
+    if isinstance(matches, list) and matches:
+        console.print()
+        table = Table(title="People Matches")
+        table.add_column("Name")
+        table.add_column("Email")
+        table.add_column("Sources")
+        for p in matches:
+            if not isinstance(p, dict):
+                continue
+            sources = p.get("sources")
+            sources_s = ",".join([s for s in sources if isinstance(s, str)]) if isinstance(sources, list) else ""
+            table.add_row(str(p.get("display_name") or ""), str(p.get("email") or ""), sources_s)
+        console.print(table)
+
+
 def _intent_from_tools(tool_calls: list[dict[str, Any]]) -> str:
     names = [c.get("name") for c in tool_calls if isinstance(c.get("name"), str)]
     if any(n in ("gcal_delete_event", "gcal_batch_delete_events") for n in names):
         return "delete_event"
-    if "gcal_patch_event" in names:
+    if any(
+        n
+        in (
+            "gcal_patch_event",
+            "gcal_batch_patch_events",
+            "gcal_add_google_meet",
+            "gcal_add_attendees",
+            "gcal_set_visibility",
+            "gcal_set_reminder",
+            "gcal_set_title",
+            "gcal_set_description",
+            "gcal_set_location",
+            "gcal_set_transparency",
+            "gcal_set_color",
+            "gcal_set_guest_permissions",
+            "gcal_notify_attendees",
+        )
+        for n in names
+    ):
         return "update_event"
-    if "gcal_create_event" in names:
+    if any(n in ("gcal_create_event", "gcal_batch_create_events") for n in names):
         return "create_event"
     if "gcal_suggest_slots" in names:
         return "suggest_slots"
@@ -225,8 +505,11 @@ def _build_chat_response(
         if isinstance(tool_use_id, str):
             result_ref_by_tool_use_id[tool_use_id] = f"tool_result_{i}"
 
+    call_by_tool_use_id: dict[str, dict[str, Any]] = {}
     for call in tool_calls:
         tool_use_id = call.get("tool_use_id")
+        if isinstance(tool_use_id, str):
+            call_by_tool_use_id[tool_use_id] = call
         actions.append(
             {
                 "type": "tool_call",
@@ -236,9 +519,43 @@ def _build_chat_response(
             }
         )
 
+    # If the model tried an update tool, failed, and then succeeded on the same target,
+    # don't treat the earlier attempt as a user-visible failure (trace still captures it).
+    recovered_error_tool_use_ids: set[str] = set()
+    successful_targets_by_tool: set[tuple[str, str]] = set()
+    for tr in tool_results:
+        if tr.get("is_error") is True:
+            continue
+        name = tr.get("name")
+        tool_use_id = tr.get("tool_use_id")
+        call = call_by_tool_use_id.get(tool_use_id) if isinstance(tool_use_id, str) else None
+        if not isinstance(name, str) or not isinstance(call, dict):
+            continue
+        inp = call.get("input")
+        if isinstance(inp, dict) and isinstance(inp.get("event_id"), str):
+            successful_targets_by_tool.add((name, inp["event_id"]))
+
+    for tr in tool_results:
+        if tr.get("is_error") is not True:
+            continue
+        name = tr.get("name")
+        tool_use_id = tr.get("tool_use_id")
+        call = call_by_tool_use_id.get(tool_use_id) if isinstance(tool_use_id, str) else None
+        if not isinstance(name, str) or not isinstance(call, dict):
+            continue
+        inp = call.get("input")
+        if isinstance(inp, dict) and isinstance(inp.get("event_id"), str):
+            if (name, inp["event_id"]) in successful_targets_by_tool and isinstance(tool_use_id, str):
+                recovered_error_tool_use_ids.add(tool_use_id)
+
     for tr in tool_results:
         out = tr.get("output")
+        tool_name = tr.get("name")
         if tr.get("is_error") is True and isinstance(out, dict):
+            tool_use_id = tr.get("tool_use_id")
+            if isinstance(tool_use_id, str) and tool_use_id in recovered_error_tool_use_ids:
+                data.setdefault("notes", []).append("Recovered from an intermediate tool error during execution.")
+                continue
             errors.append(out.get("error") if isinstance(out.get("error"), dict) else {"message": "tool_error"})
             continue
         if not isinstance(out, dict):
@@ -246,31 +563,63 @@ def _build_chat_response(
 
         if isinstance(out.get("events"), list):
             data["events"] = out["events"]
-        if isinstance(out.get("matches"), list):
+        if tool_name == "gcal_search_events" and isinstance(out.get("matches"), list):
             if not data["events"]:
                 data["events"] = out["matches"]
             data["match_count"] = out.get("match_count")
+        if tool_name == "people_search" and isinstance(out.get("matches"), list):
+            data["people_matches"] = out["matches"]
+            data["people_match_count"] = out.get("match_count")
+            if isinstance(out.get("notes"), list):
+                data.setdefault("notes", []).extend(out.get("notes") or [])
+        if tool_name == "people_status" and isinstance(out.get("ok"), bool):
+            data["people_status"] = out
         if isinstance(out.get("event"), dict):
             data["events"] = [out["event"]]
         if isinstance(out.get("suggested_slots"), list):
             data["suggested_slots"] = out["suggested_slots"]
+        if isinstance(out.get("calendars_considered"), list):
+            data["calendars_considered"] = out.get("calendars_considered")
+        if isinstance(out.get("unavailable_calendars"), list):
+            data["unavailable_calendars"] = out.get("unavailable_calendars")
+        if isinstance(out.get("calendars"), list):
+            data["calendars"] = out.get("calendars")
+        if tool_name == "people_sync_contacts" and isinstance(out.get("ok"), bool):
+            data["people_sync"] = out
         if isinstance(out.get("created_event"), dict):
             data["created_event"] = out["created_event"]
         if isinstance(out.get("before"), dict) and isinstance(out.get("after"), dict):
             data["updated_event_before"] = out["before"]
             data["updated_event_after"] = out["after"]
+        if isinstance(out.get("after"), dict) and isinstance(out.get("after", {}).get("meet_link"), str):
+            data["meet_link"] = out["after"]["meet_link"]
         if out.get("deleted") is True and isinstance(out.get("event_id"), str):
             data.setdefault("deleted", []).append({"id": out["event_id"]})
         if isinstance(out.get("results"), list) and isinstance(out.get("summary"), dict):
-            data["batch_delete"] = {"results": out["results"], "summary": out["summary"]}
+            if tr.get("name") == "gcal_batch_delete_events":
+                data["batch_delete"] = {"results": out["results"], "summary": out["summary"]}
+            if tr.get("name") == "gcal_batch_create_events":
+                data["batch_create"] = {"results": out["results"], "summary": out["summary"]}
+            if tr.get("name") == "gcal_batch_patch_events":
+                data["batch_patch"] = {"results": out["results"], "summary": out["summary"]}
+        if isinstance(out.get("conflicts"), list):
+            data["conflicts"] = out.get("conflicts")
+            data["conflict_count"] = out.get("conflict_count")
+            data["conflict_window"] = out.get("window")
         if tr.get("name") == "gcal_turn_control":
             data["turn_control"] = out
+
+    intent = _intent_from_tools(tool_calls)
+    if isinstance(data.get("turn_control"), dict):
+        tc_intent = data["turn_control"].get("intent")
+        if isinstance(tc_intent, str) and tc_intent:
+            intent = tc_intent
 
     return {
         "ok": len(errors) == 0,
         "conversation_id": conversation_id,
         "turn_id": turn_id,
-        "intent": _intent_from_tools(tool_calls),
+        "intent": intent,
         "assistant_text": assistant_text,
         "time_zone": time_zone,
         "actions": actions,
@@ -297,6 +646,20 @@ def _infer_turn_control_from_text(assistant_text: str) -> dict[str, Any]:
     return _default_turn_control()
 
 
+def _assistant_already_asked_anything_else(assistant_text: str) -> bool:
+    t = assistant_text.strip().lower()
+    if not t:
+        return False
+    return any(
+        phrase in t
+        for phrase in (
+            "anything else",
+            "anything i can help",
+            "what else",
+        )
+    )
+
+
 def _user_means_done(user_input: str) -> bool:
     t = " ".join(user_input.strip().lower().split())
     if t in {"no", "nope", "nah", "all set", "done", "exit", "quit"}:
@@ -320,6 +683,21 @@ def _default_token_path(*, profile: str) -> Path:
 def _default_session_path(*, profile: str, session: str) -> Path:
     return Path(".secrets") / profile / "sessions" / f"{session}.json"
 
+def _default_people_store_path(*, profile: str) -> Path:
+    return Path(".secrets") / profile / "people.json"
+
+
+def _env_bool(name: str) -> bool | None:
+    v = os.getenv(name)
+    if v is None or v == "":
+        return None
+    t = v.strip().lower()
+    if t in {"1", "true", "yes", "y", "on"}:
+        return True
+    if t in {"0", "false", "no", "n", "off"}:
+        return False
+    return None
+
 
 def _confirm_write(tool_name: str, tool_input: dict[str, Any], *, yes: bool) -> bool:
     if yes:
@@ -330,32 +708,121 @@ def _confirm_write(tool_name: str, tool_input: dict[str, Any], *, yes: bool) -> 
     ConsoleErr.print(_safe_json(tool_input))
     return typer.confirm("Proceed?", default=False)
 
+def _summarize_write_action(tool_name: str, tool_input: dict[str, Any]) -> dict[str, str]:
+    def s(v: Any) -> str:
+        if v is None:
+            return ""
+        if isinstance(v, (str, int, float, bool)):
+            return str(v)
+        return ""
+
+    def patch_dt(patch: Any, which: str) -> str:
+        if not isinstance(patch, dict):
+            return ""
+        v = patch.get(which)
+        if isinstance(v, str):
+            return v
+        if isinstance(v, dict):
+            # Google can use dateTime or date for all-day.
+            dt_v = v.get("dateTime") or v.get("date")
+            return dt_v if isinstance(dt_v, str) else ""
+        return ""
+
+    if tool_name == "gcal_create_event":
+        return {
+            "tool": tool_name,
+            "summary": s(tool_input.get("summary")),
+            "start": s(tool_input.get("start_rfc3339")),
+            "end": s(tool_input.get("end_rfc3339")),
+            "event_id": "",
+        }
+    if tool_name in ("gcal_patch_event",):
+        patch = tool_input.get("patch")
+        patch_keys = ""
+        if isinstance(patch, dict):
+            patch_keys = ",".join(sorted([k for k in patch.keys() if isinstance(k, str)])[:6])
+        return {
+            "tool": tool_name,
+            "summary": patch_keys,
+            "start": patch_dt(patch, "start"),
+            "end": patch_dt(patch, "end"),
+            "event_id": s(tool_input.get("event_id")),
+        }
+    if tool_name in ("gcal_add_google_meet", "gcal_notify_attendees"):
+        return {"tool": tool_name, "summary": s(tool_input.get("notify")), "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name == "gcal_add_attendees":
+        attendees = tool_input.get("attendees")
+        summary = ""
+        if isinstance(attendees, list):
+            summary = ",".join([a for a in attendees if isinstance(a, str)][:3])
+        return {"tool": tool_name, "summary": summary, "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name == "gcal_set_visibility":
+        return {"tool": tool_name, "summary": s(tool_input.get("visibility")), "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name == "gcal_set_reminder":
+        return {"tool": tool_name, "summary": f"{s(tool_input.get('method'))}@{s(tool_input.get('minutes'))}m", "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name == "gcal_set_title":
+        return {"tool": tool_name, "summary": s(tool_input.get("summary")), "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name == "gcal_set_description":
+        desc = tool_input.get("description")
+        return {"tool": tool_name, "summary": f"len={len(desc) if isinstance(desc, str) else 0}", "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name == "gcal_set_location":
+        return {"tool": tool_name, "summary": s(tool_input.get("location")), "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name == "gcal_set_transparency":
+        return {"tool": tool_name, "summary": s(tool_input.get("transparency")), "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name == "gcal_set_color":
+        return {"tool": tool_name, "summary": s(tool_input.get("color_id")), "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name == "gcal_set_guest_permissions":
+        flags: list[str] = []
+        if "guests_can_invite_others" in tool_input:
+            flags.append(f"invite={s(tool_input.get('guests_can_invite_others'))}")
+        if "guests_can_modify" in tool_input:
+            flags.append(f"modify={s(tool_input.get('guests_can_modify'))}")
+        if "guests_can_see_other_guests" in tool_input:
+            flags.append(f"seeGuests={s(tool_input.get('guests_can_see_other_guests'))}")
+        return {"tool": tool_name, "summary": ",".join(flags), "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name in ("gcal_delete_event",):
+        return {"tool": tool_name, "summary": "", "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+    if tool_name in ("gcal_batch_delete_events", "gcal_batch_create_events", "gcal_batch_patch_events"):
+        count = ""
+        if tool_name == "gcal_batch_delete_events" and isinstance(tool_input.get("event_ids"), list):
+            count = str(len(tool_input["event_ids"]))
+        if tool_name == "gcal_batch_create_events" and isinstance(tool_input.get("events"), list):
+            count = str(len(tool_input["events"]))
+        if tool_name == "gcal_batch_patch_events" and isinstance(tool_input.get("event_patches"), list):
+            count = str(len(tool_input["event_patches"]))
+        return {"tool": tool_name, "summary": f"count={count}" if count else "", "start": "", "end": "", "event_id": ""}
+    return {"tool": tool_name, "summary": "", "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
+
+
+def _confirm_write_batch(tool_uses: list[dict[str, Any]], *, yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    if not tool_uses:
+        return False
+
+    table = Table(title="Write Actions (batch approval)")
+    table.add_column("Tool")
+    table.add_column("Summary / Fields")
+    table.add_column("Start")
+    table.add_column("End")
+    table.add_column("Event ID")
+
+    for tu in tool_uses:
+        name = tu.get("name")
+        inp = tu.get("input")
+        if not isinstance(name, str) or not isinstance(inp, dict):
+            continue
+        row = _summarize_write_action(name, inp)
+        table.add_row(row["tool"], row["summary"], row["start"], row["end"], row["event_id"])
+
+    ConsoleErr.print(table)
+    return typer.confirm("Proceed with all write actions?", default=False)
+
 
 def _system_prompt(*, time_zone: str, workday: tuple[str, str], lunch: tuple[str, str], workweek_days: list[str]) -> str:
-    wd_start, wd_end = workday
-    l_start, l_end = lunch
-    now_local = dt.datetime.now(tz=ZoneInfo(time_zone)).isoformat()
-    today_local = now_local.split("T", 1)[0]
-    return "\n".join(
-        [
-            "You are an expert executive assistant for Google Calendar operations.",
-            "Never hallucinate events; always call tools to read real calendar data before summarizing.",
-            f"All times must be interpreted and expressed in timezone: {time_zone}.",
-            f"Current local date/time context: now={now_local} today={today_local}.",
-            "Interpret relative dates (today/tomorrow/next week) using the provided current local date/time context; do not ask the user for today's date.",
-            "Before any write action (create/update/delete), you must ask for explicit confirmation from the user.",
-            f"Workweek days: {', '.join(workweek_days)}.",
-            f"Workday: {wd_start}-{wd_end}.",
-            f"Lunch break (avoid scheduling): {l_start}-{l_end}.",
-            "When scheduling, propose 3-5 options that avoid conflicts within the workday window.",
-            "Return plain text to the user (no markdown tables).",
-            "At the end of EVERY turn, call the tool `gcal_turn_control` with structured turn state:",
-            "- state=needs_input if you need the user to answer a question (include follow_up_question).",
-            "- state=ready if you completed the user's request and ask 'Anything else I can help with?'.",
-            "- state=done only if the user explicitly says they are done (e.g., 'no', 'all set').",
-            "- end_session=true only when state=done.",
-        ]
-    )
+    return build_base_system_prompt(time_zone=time_zone, workday=workday, lunch=lunch, workweek_days=workweek_days)
 
 
 @dataclass
@@ -372,7 +839,11 @@ class GcalContext:
     json_indent: int
     trace_path: Path | None
     yes: bool
+    people_enabled: bool
+    people_include_other_contacts: bool
+    people_store_path: Path
     system_append_path: Path | None
+    no_system_append: bool
     session: str | None
     session_path: Path | None
     session_reset: bool
@@ -395,10 +866,32 @@ def gcal_callback(
     json_indent: int = typer.Option(0, "--json-indent", help="Indent JSON output for readability (0 = compact)"),
     trace: Path | None = typer.Option(None, "--trace"),
     yes: bool = typer.Option(False, "--yes"),
+    people: bool = typer.Option(
+        _env_bool("CEO_GOOGLE_PEOPLE") if _env_bool("CEO_GOOGLE_PEOPLE") is not None else True,
+        "--people/--no-people",
+        help="Enable Google People API (contacts) as an optional source for resolving names to emails.",
+    ),
+    people_other_contacts: bool = typer.Option(
+        _env_bool("CEO_PEOPLE_INCLUDE_OTHER_CONTACTS")
+        if _env_bool("CEO_PEOPLE_INCLUDE_OTHER_CONTACTS") is not None
+        else True,
+        "--people-other-contacts/--no-people-other-contacts",
+        help="If People is enabled, also include Google 'Other contacts' (auto-saved recipients). Requires contacts.other.readonly scope.",
+    ),
+    people_store_path: Path | None = typer.Option(
+        None,
+        "--people-store-path",
+        help="Path to local people store (derived from calendar + contacts); defaults to ./.secrets/<profile>/people.json",
+    ),
     system_append: Path | None = typer.Option(
         None,
         "--system-append",
         help="Path to a text file appended to the built-in system prompt (CEO prefs, company context, style).",
+    ),
+    no_system_append: bool = typer.Option(
+        False,
+        "--no-system-append",
+        help="Disable loading any system prompt appendix (for baseline testing).",
     ),
     session: str | None = typer.Option(
         None,
@@ -413,6 +906,9 @@ def gcal_callback(
     session_reset: bool = typer.Option(False, "--session-reset", help="Reset session state before running."),
 ) -> None:
     token_path_final = token_path or Path(_env("CEO_GCAL_TOKEN_PATH") or _default_token_path(profile=profile))
+    people_store_path_final = people_store_path or Path(
+        _env("CEO_PEOPLE_STORE_PATH") or _default_people_store_path(profile=profile)
+    )
     format_final = format or ("pretty" if sys.stdout.isatty() else "json")
     ctx.obj = GcalContext(
         profile=profile,
@@ -427,18 +923,429 @@ def gcal_callback(
         json_indent=json_indent,
         trace_path=trace,
         yes=yes,
+        people_enabled=bool(people),
+        people_include_other_contacts=bool(people_other_contacts),
+        people_store_path=people_store_path_final,
         system_append_path=system_append,
+        no_system_append=no_system_append,
         session=session,
         session_path=session_path,
         session_reset=session_reset,
     )
 
 
+@dataclass
+class PeopleContext:
+    profile: str
+    credentials_path: Path
+    token_path: Path
+    people_store_path: Path
+    format: str
+    json_indent: int
+    trace_path: Path | None
+    include_calendar_scope: bool
+
+
+@people_app.callback()
+def people_callback(
+    ctx: typer.Context,
+    profile: str = typer.Option(_env("CEO_PEOPLE_PROFILE") or _env("CEO_GCAL_PROFILE") or "default", "--profile"),
+    credentials_path: Path = typer.Option(
+        Path(_env("CEO_GCAL_CREDENTIALS_PATH") or "credentials.json"), "--credentials"
+    ),
+    token_path: Path | None = typer.Option(None, "--token-path"),
+    people_store_path: Path | None = typer.Option(None, "--people-store-path"),
+    format: str | None = typer.Option(None, "--format", help="Output format (default: pretty in TTY, json otherwise)"),
+    json_indent: int = typer.Option(0, "--json-indent", help="Indent JSON output for readability (0 = compact)"),
+    trace: Path | None = typer.Option(None, "--trace"),
+    include_calendar_scope: bool = typer.Option(
+        True,
+        "--include-calendar-scope/--no-include-calendar-scope",
+        help="If enabled (default), consent includes Calendar scope too so the same token works for gcal + people.",
+    ),
+) -> None:
+    token_path_final = token_path or Path(_env("CEO_GCAL_TOKEN_PATH") or _default_token_path(profile=profile))
+    people_store_path_final = people_store_path or Path(
+        _env("CEO_PEOPLE_STORE_PATH") or _default_people_store_path(profile=profile)
+    )
+    format_final = format or ("pretty" if sys.stdout.isatty() else "json")
+    ctx.obj = PeopleContext(
+        profile=profile,
+        credentials_path=credentials_path,
+        token_path=token_path_final,
+        people_store_path=people_store_path_final,
+        format=format_final,
+        json_indent=json_indent,
+        trace_path=trace,
+        include_calendar_scope=include_calendar_scope,
+    )
+
+
+@people_app.command()
+def status(ctx: typer.Context) -> None:
+    """Show local People cache stats (no network)."""
+    c: PeopleContext = ctx.obj
+    store = PeopleStore(path=c.people_store_path)
+    payload = {"ok": True, "command": "people_status", "data": {"stats": store.stats()}, "errors": []}
+    _emit_people(c.format, payload, json_indent=c.json_indent)
+
+
+@people_app.command()
+def sync(
+    ctx: typer.Context,
+    page_size: int = typer.Option(100, "--page-size"),
+    max_pages: int = typer.Option(3, "--max-pages"),
+    reset: bool = typer.Option(
+        False,
+        "--reset/--no-reset",
+        help="Reset (delete) the local people store before syncing (useful after changing scopes/sources).",
+    ),
+    include_other_contacts: bool = typer.Option(
+        False,
+        "--include-other-contacts/--no-include-other-contacts",
+        help="Also sync Google 'Other contacts' (auto-saved recipients). Requires contacts.other.readonly scope.",
+    ),
+) -> None:
+    """Sync Google Contacts into the local People store (People API)."""
+    c: PeopleContext = ctx.obj
+    scopes = ["https://www.googleapis.com/auth/contacts.readonly"]
+    if include_other_contacts:
+        scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    if c.include_calendar_scope:
+        scopes.insert(0, "https://www.googleapis.com/auth/calendar")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+
+    google_api_calls: list[dict[str, Any]] = []
+    people = PeopleClient(credentials=creds, google_api_calls=google_api_calls)
+    store = PeopleStore(path=c.people_store_path)
+    if reset and store.path.exists():
+        store.path.unlink()
+
+    token: str | None = None
+    total_contacts = 0
+    total_other = 0
+    pages = 0
+    page_size = max(1, min(int(page_size), 200))
+    max_pages = max(1, min(int(max_pages), 20))
+    while pages < max_pages:
+        resp = people.list_my_contacts(page_size=page_size, page_token=token)
+        items = resp.get("people", [])
+        if isinstance(items, list):
+            store.upsert_many([p for p in items if isinstance(p, dict)])
+            total_contacts += len([p for p in items if isinstance(p, dict)])
+        token = resp.get("next_page_token") if isinstance(resp.get("next_page_token"), str) else None
+        pages += 1
+        if not token:
+            break
+
+    other_pages = 0
+    other_errors: list[dict[str, Any]] = []
+    if include_other_contacts:
+        other_token: str | None = None
+        while other_pages < max_pages:
+            try:
+                resp2 = people.list_other_contacts(page_size=page_size, page_token=other_token)
+            except Exception as exc:  # noqa: BLE001
+                other_errors.append({"type": exc.__class__.__name__, "message": str(exc)})
+                break
+            items2 = resp2.get("people", [])
+            if isinstance(items2, list):
+                store.upsert_many([p for p in items2 if isinstance(p, dict)])
+                total_other += len([p for p in items2 if isinstance(p, dict)])
+            other_token = resp2.get("next_page_token") if isinstance(resp2.get("next_page_token"), str) else None
+            other_pages += 1
+            if not other_token:
+                break
+
+    payload = {
+        "ok": True if not other_errors else False,
+        "command": "people_sync",
+        "data": {
+            "synced_contacts": total_contacts,
+            "pages_contacts": pages,
+            "synced_other_contacts": total_other,
+            "pages_other_contacts": other_pages,
+            "stats": store.stats(),
+        },
+        "errors": other_errors,
+    }
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "timestamp_ms": now_epoch_ms(),
+                "command": "people_sync",
+                "params": {"page_size": page_size, "max_pages": max_pages},
+                "google_api_calls": google_api_calls,
+                "result": payload,
+            }
+        )
+    _emit_people(c.format, payload, json_indent=c.json_indent)
+
+
+@people_app.command()
+def search(
+    ctx: typer.Context,
+    query: str = typer.Argument(...),
+    max_results: int = typer.Option(10, "--max-results"),
+    domain_hint: str | None = typer.Option(None, "--domain-hint"),
+    remote: bool = typer.Option(True, "--remote/--no-remote", help="Also query People API (searchContacts)."),
+) -> None:
+    """Search contacts by name/email (local cache + optional People API)."""
+    c: PeopleContext = ctx.obj
+    store = PeopleStore(path=c.people_store_path)
+    max_results = max(1, min(int(max_results), 20))
+
+    local = store.search(query_text=query, max_results=max_results, domain_hint=domain_hint)
+    local_matches = local.get("matches", []) if isinstance(local.get("matches"), list) else []
+
+    remote_matches: list[dict[str, Any]] = []
+    google_api_calls: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    if remote:
+        scopes = ["https://www.googleapis.com/auth/contacts.readonly"]
+        if c.include_calendar_scope:
+            scopes.insert(0, "https://www.googleapis.com/auth/calendar")
+        creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+        people = PeopleClient(credentials=creds, google_api_calls=google_api_calls)
+        try:
+            resp = people.search_contacts(query_text=query, page_size=max_results)
+            remote_matches = resp.get("matches", []) if isinstance(resp.get("matches"), list) else []
+            store.upsert_many([p for p in remote_matches if isinstance(p, dict)])
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"type": exc.__class__.__name__, "message": str(exc)})
+
+    merged_by_email: dict[str, dict[str, Any]] = {}
+    for src in (local_matches, remote_matches):
+        for p in src:
+            if not isinstance(p, dict):
+                continue
+            email = p.get("email")
+            if isinstance(email, str) and email:
+                merged_by_email[email.lower()] = p
+    merged = list(merged_by_email.values())[:max_results]
+
+    payload = {
+        "ok": len(errors) == 0,
+        "command": "people_search",
+        "data": {
+            "query": query,
+            "matches": merged,
+            "match_count": len(merged),
+            "local_match_count": len(local_matches) if isinstance(local_matches, list) else 0,
+            "remote_match_count": len(remote_matches) if isinstance(remote_matches, list) else 0,
+            "stats": store.stats(),
+        },
+        "errors": errors,
+    }
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "timestamp_ms": now_epoch_ms(),
+                "command": "people_search",
+                "params": {"query": query, "max_results": max_results, "domain_hint": domain_hint, "remote": remote},
+                "google_api_calls": google_api_calls,
+                "result": payload,
+            }
+        )
+    _emit_people(c.format, payload, json_indent=c.json_indent)
+
+
+@people_app.command("ingest-calendar")
+def ingest_calendar(
+    ctx: typer.Context,
+    calendar_id: str = typer.Option(_env("CEO_GCAL_CALENDAR_ID") or "primary", "--calendar-id"),
+    tz: str = typer.Option(_env("CEO_GCAL_TIME_ZONE") or "America/Los_Angeles", "--tz"),
+    lookback_days: int = typer.Option(90, "--lookback-days"),
+    page_size: int = typer.Option(250, "--page-size"),
+    max_pages: int = typer.Option(10, "--max-pages"),
+) -> None:
+    """
+    Deterministically ingest calendar attendees/organizers into the local People store.
+    Updates `last_calendar_seen_at` (UTC Z) for emails observed on events in the lookback window.
+    """
+    c: PeopleContext = ctx.obj
+    if not c.include_calendar_scope:
+        raise typer.BadParameter("--include-calendar-scope is required for ingest-calendar")
+
+    lookback_days = max(1, min(int(lookback_days), 3650))
+    page_size = max(1, min(int(page_size), 2500))
+    max_pages = max(1, min(int(max_pages), 50))
+
+    scopes = [
+        "https://www.googleapis.com/auth/calendar",
+        "https://www.googleapis.com/auth/contacts.readonly",
+    ]
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+
+    google_api_calls: list[dict[str, Any]] = []
+    gcal = GCalClient(credentials=creds, google_api_calls=google_api_calls)
+    store = PeopleStore(path=c.people_store_path)
+
+    now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    time_max = now_utc.isoformat().replace("+00:00", "Z")
+    time_min = (now_utc - dt.timedelta(days=lookback_days)).isoformat().replace("+00:00", "Z")
+
+    last_seen_by_email: dict[str, str] = {}
+    event_count = 0
+
+    token: str | None = None
+    pages = 0
+    while pages < max_pages:
+        out = gcal.list_events(
+            calendar_id=calendar_id,
+            time_min_rfc3339=time_min,
+            time_max_rfc3339=time_max,
+            max_results=page_size,
+            page_token=token,
+        )
+        events = out.get("events", [])
+        if isinstance(events, list):
+            for e in events:
+                if not isinstance(e, dict):
+                    continue
+                event_count += 1
+                start = e.get("start")
+                if not isinstance(start, str) or not start.strip():
+                    continue
+                try:
+                    seen_at = iso_to_utc_z(start, default_time_zone=tz)
+                except Exception:  # noqa: BLE001
+                    continue
+
+                emails: list[str] = []
+                organizer = e.get("organizer_email")
+                if isinstance(organizer, str) and organizer.strip():
+                    emails.append(organizer.strip())
+                attendees = e.get("attendees")
+                if isinstance(attendees, list):
+                    for a in attendees:
+                        if not isinstance(a, dict):
+                            continue
+                        em = a.get("email")
+                        if isinstance(em, str) and em.strip():
+                            emails.append(em.strip())
+
+                for em in emails:
+                    key = em.lower()
+                    prev = last_seen_by_email.get(key)
+                    if prev is None or seen_at > prev:
+                        last_seen_by_email[key] = seen_at
+
+        token = out.get("next_page_token") if isinstance(out.get("next_page_token"), str) else None
+        pages += 1
+        if not token:
+            break
+
+    upserts = []
+    for email, seen_at in last_seen_by_email.items():
+        upserts.append({"email": email, "source": "calendar_seen", "last_calendar_seen_at": seen_at})
+    store.upsert_many(upserts)
+
+    payload = {
+        "ok": True,
+        "command": "people_ingest_calendar",
+        "data": {
+            "calendar_id": calendar_id,
+            "time_zone": tz,
+            "lookback_days": lookback_days,
+            "time_min_rfc3339": time_min,
+            "time_max_rfc3339": time_max,
+            "pages": pages,
+            "events_scanned": event_count,
+            "unique_emails_seen": len(last_seen_by_email),
+            "stats": store.stats(),
+        },
+        "errors": [],
+    }
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "timestamp_ms": now_epoch_ms(),
+                "command": "people_ingest_calendar",
+                "params": {
+                    "calendar_id": calendar_id,
+                    "tz": tz,
+                    "lookback_days": lookback_days,
+                    "page_size": page_size,
+                    "max_pages": max_pages,
+                },
+                "google_api_calls": google_api_calls,
+                "result": payload,
+            }
+        )
+    _emit_people(c.format, payload, json_indent=c.json_indent)
+
+
+@people_segments_app.command("summary")
+def segments_summary(
+    ctx: typer.Context,
+    domain: str = typer.Option("carbonrobotics.com", "--domain"),
+    format: str | None = typer.Option(None, "--format", help="Output format (pretty or json)."),
+    json_indent: int | None = typer.Option(None, "--json-indent", help="Indent JSON output (0 = compact)."),
+) -> None:
+    """Show segment counts derived from the local People store."""
+    c: PeopleContext = ctx.obj
+    store = PeopleStore(path=c.people_store_path)
+    store_data = store.load()
+    payload = {
+        "ok": True,
+        "command": "people_segments_summary",
+        "data": {"domain": domain, "segments": segment_summary(store_data=store_data, domain=domain), "stats": store.stats()},
+        "errors": [],
+    }
+    _emit_people(format or c.format, payload, json_indent=c.json_indent if json_indent is None else int(json_indent))
+
+
+@people_segments_app.command("members")
+def segments_members(
+    ctx: typer.Context,
+    segment: str = typer.Argument(...),
+    domain: str = typer.Option("carbonrobotics.com", "--domain"),
+    limit: int = typer.Option(50, "--limit"),
+    format: str | None = typer.Option(None, "--format", help="Output format (pretty or json)."),
+    json_indent: int | None = typer.Option(None, "--json-indent", help="Indent JSON output (0 = compact)."),
+) -> None:
+    """List members of a virtual segment derived from the local People store."""
+    c: PeopleContext = ctx.obj
+    store = PeopleStore(path=c.people_store_path)
+    store_data = store.load()
+    limit = max(1, min(int(limit), 500))
+    try:
+        seg = segment_members(store_data=store_data, segment=segment, domain=domain)
+        members = seg.people[:limit]
+        payload = {
+            "ok": True,
+            "command": "people_segments_members",
+            "data": {
+                "segment": seg.name,
+                "domain": domain,
+                "member_count": len(seg.people),
+                "members": members,
+                "stats": store.stats(),
+            },
+            "errors": [],
+        }
+    except Exception as exc:  # noqa: BLE001
+        payload = {
+            "ok": False,
+            "command": "people_segments_members",
+            "data": {"segment": segment, "domain": domain, "member_count": 0, "members": [], "stats": store.stats()},
+            "errors": [{"type": exc.__class__.__name__, "message": str(exc)}],
+        }
+    _emit_people(format or c.format, payload, json_indent=c.json_indent if json_indent is None else int(json_indent))
+
+
 def _load_system_append(path: Path | None) -> str:
+    # This can be disabled via --no-system-append (handled by caller).
     if path is None:
         env_path = _env("CEO_GCAL_SYSTEM_APPEND_PATH")
         if env_path:
             path = Path(env_path)
+    if path is None:
+        default_path = Path("prompts") / "gcal_system_append.txt"
+        if default_path.exists():
+            path = default_path
     if path is None:
         return ""
     if not path.exists():
@@ -477,51 +1384,54 @@ def ask(ctx: typer.Context, prompt: str = typer.Argument(...)) -> None:
     if not api_key:
         raise typer.BadParameter("ANTHROPIC_API_KEY is required for LLM commands")
 
-    creds = load_credentials(
-        scopes=["https://www.googleapis.com/auth/calendar"],
-        credentials_path=c.credentials_path,
-        token_path=c.token_path,
-    )
+    scopes = ["https://www.googleapis.com/auth/calendar"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
 
     session_path_final, state = _load_or_init_session(c)
     conversation_id = state.conversation_id if state else str(uuid.uuid4())
     turn_id = (state.turn_id + 1) if state else 1
     sys_prompt = _system_prompt(time_zone=c.time_zone, workday=c.workday, lunch=c.lunch, workweek_days=c.workweek_days)
-    append = _load_system_append(c.system_append_path)
-    if append:
-        sys_prompt = sys_prompt + "\n\n" + "Additional context and preferences:\n" + append
-
-    claude = ClaudeMessagesClient(api_key=api_key)
-    settings = ClaudeSettings(model=_env("CLAUDE_MODEL") or "claude-3-5-haiku-20241022")
+    append = "" if c.no_system_append else _load_system_append(c.system_append_path)
+    sys_prompt = append_system_prompt(sys_prompt, append)
+    model = _env("CLAUDE_MODEL") or "claude-3-5-haiku-20241022"
 
     trace_writer = JsonlTraceWriter(c.trace_path) if c.trace_path else None
 
     def confirm(name: str, payload: dict[str, Any]) -> bool:
         return _confirm_write(name, payload, yes=c.yes)
 
+    def confirm_batch(tool_uses: list[dict[str, Any]]) -> bool:
+        return _confirm_write_batch(tool_uses, yes=c.yes)
+
     messages = state.messages if state else None
     user_input = prompt
 
-    while True:
-        google_api_calls: list[dict[str, Any]] = []
-        tool_rt = ToolRuntime(
-            credentials=creds,
-            google_api_calls=google_api_calls,
-            default_calendar_id=c.calendar_id,
-            default_time_zone=c.time_zone,
-        )
+    runtime_cfg = GcalAgentRuntimeConfig(
+        default_calendar_id=c.calendar_id,
+        default_time_zone=c.time_zone,
+        people_store_path=c.people_store_path,
+    )
 
-        turn = run_turn(
-            claude=claude,
-            settings=settings,
+    while True:
+        result = run_gcal_agent_turn(
+            api_key=api_key,
+            credentials=creds,
+            model=model,
             system_prompt=sys_prompt,
             user_input=user_input,
             messages=messages,
-            tool_runtime=tool_rt,
             auto_approve_writes=c.yes,
             confirm_write=confirm,
+            confirm_write_batch=confirm_batch,
+            runtime=runtime_cfg,
         )
+        turn = result.turn
         messages = turn["messages"]
+        google_api_calls = result.google_api_calls
 
         response_json = _build_chat_response(
             conversation_id=conversation_id,
@@ -570,12 +1480,21 @@ def ask(ctx: typer.Context, prompt: str = typer.Argument(...)) -> None:
             break
 
         follow_up = turn_control.get("follow_up_question")
-        prompt_text = follow_up if isinstance(follow_up, str) and follow_up.strip() else "Anything else?"
+        if isinstance(follow_up, str) and follow_up.strip():
+            prompt_text = follow_up.strip()
+        else:
+            prompt_text = ""
         try:
-            ConsoleErr.print(prompt_text)
+            if prompt_text:
+                ConsoleErr.print(prompt_text)
+            elif not _assistant_already_asked_anything_else(response_json.get("assistant_text", "") or ""):
+                ConsoleErr.print("Anything else?")
             user_input = typer.prompt("you")
         except (EOFError, KeyboardInterrupt):
             break
+        if not user_input.strip():
+            # Avoid sending empty messages to Claude; just reprompt.
+            continue
         if _user_means_done(user_input):
             break
         turn_id += 1
@@ -589,20 +1508,19 @@ def chat(ctx: typer.Context) -> None:
     if not api_key:
         raise typer.BadParameter("ANTHROPIC_API_KEY is required for LLM commands")
 
-    creds = load_credentials(
-        scopes=["https://www.googleapis.com/auth/calendar"],
-        credentials_path=c.credentials_path,
-        token_path=c.token_path,
-    )
+    scopes = ["https://www.googleapis.com/auth/calendar"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
 
     session_path_final, state = _load_or_init_session(c)
     conversation_id = state.conversation_id if state else str(uuid.uuid4())
     sys_prompt = _system_prompt(time_zone=c.time_zone, workday=c.workday, lunch=c.lunch, workweek_days=c.workweek_days)
-    append = _load_system_append(c.system_append_path)
-    if append:
-        sys_prompt = sys_prompt + "\n\n" + "Additional context and preferences:\n" + append
-    claude = ClaudeMessagesClient(api_key=api_key)
-    settings = ClaudeSettings(model=_env("CLAUDE_MODEL") or "claude-3-5-haiku-20241022")
+    append = "" if c.no_system_append else _load_system_append(c.system_append_path)
+    sys_prompt = append_system_prompt(sys_prompt, append)
+    model = _env("CLAUDE_MODEL") or "claude-3-5-haiku-20241022"
     trace_writer = JsonlTraceWriter(c.trace_path) if c.trace_path else None
 
     messages: list[dict[str, Any]] = list(state.messages) if state else []
@@ -610,32 +1528,46 @@ def chat(ctx: typer.Context) -> None:
 
     ConsoleErr.print(f"conversation_id={conversation_id}")
     ConsoleErr.print("Type 'exit' to quit.")
+
+    runtime_cfg = GcalAgentRuntimeConfig(
+        default_calendar_id=c.calendar_id,
+        default_time_zone=c.time_zone,
+        people_store_path=c.people_store_path,
+    )
+
     while True:
         try:
             user_input = typer.prompt("you")
         except (EOFError, KeyboardInterrupt):
             break
+        if not user_input.strip():
+            continue
         if user_input.strip().lower() in {"exit", "quit"}:
             break
 
         turn_id += 1
-        google_api_calls: list[dict[str, Any]] = []
-        tool_rt = ToolRuntime(credentials=creds, google_api_calls=google_api_calls, default_calendar_id=c.calendar_id, default_time_zone=c.time_zone)
 
         def confirm(name: str, payload: dict[str, Any]) -> bool:
             return _confirm_write(name, payload, yes=c.yes)
 
-        turn = run_turn(
-            claude=claude,
-            settings=settings,
+        def confirm_batch(tool_uses: list[dict[str, Any]]) -> bool:
+            return _confirm_write_batch(tool_uses, yes=c.yes)
+
+        result = run_gcal_agent_turn(
+            api_key=api_key,
+            credentials=creds,
+            model=model,
             system_prompt=sys_prompt,
             user_input=user_input,
             messages=messages,
-            tool_runtime=tool_rt,
             auto_approve_writes=c.yes,
             confirm_write=confirm,
+            confirm_write_batch=confirm_batch,
+            runtime=runtime_cfg,
         )
+        turn = result.turn
         messages = turn["messages"]
+        google_api_calls = result.google_api_calls
 
         response_json = _build_chat_response(
             conversation_id=conversation_id,
