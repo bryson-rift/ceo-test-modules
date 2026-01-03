@@ -12,7 +12,18 @@ def test_normalize_event_datetime_and_attendees_and_meet() -> None:
         "organizer": {"email": "me@example.com"},
         "attendees": [{"email": "a@example.com", "responseStatus": "accepted"}],
         "htmlLink": "https://calendar.google.com/event?eid=abc123",
-        "conferenceData": {"entryPoints": [{"entryPointType": "video", "uri": "https://meet.google.com/xyz"}]},
+        "conferenceData": {
+            "entryPoints": [
+                {"entryPointType": "video", "uri": "https://meet.google.com/xyz"},
+                {
+                    "entryPointType": "phone",
+                    "uri": "tel:+1-650-555-1234",
+                    "label": "+1 650-555-1234",
+                    "pin": "123456789",
+                    "accessCode": "123456",
+                },
+            ]
+        },
         "updated": "2026-01-02T10:00:00Z",
     }
     out = normalize_event(raw)
@@ -23,6 +34,9 @@ def test_normalize_event_datetime_and_attendees_and_meet() -> None:
     assert out["organizer_email"] == "me@example.com"
     assert out["attendees"] == [{"email": "a@example.com", "response_status": "accepted"}]
     assert out["meet_link"] == "https://meet.google.com/xyz"
+    assert out["meet_dial_in"] == [
+        {"uri": "tel:+1-650-555-1234", "label": "+1 650-555-1234", "pin": "123456789", "access_code": "123456"}
+    ]
 
 
 def test_normalize_event_all_day() -> None:
@@ -35,4 +49,3 @@ def test_normalize_event_all_day() -> None:
     out = normalize_event(raw)
     assert out["start"] == "2026-01-03"
     assert out["end"] == "2026-01-04"
-

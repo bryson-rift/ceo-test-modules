@@ -99,6 +99,7 @@ def run_turn(
     tool_runtime: Any,
     auto_approve_writes: bool,
     confirm_write: Any | None,
+    confirm_write_batch: Any | None = None,
     max_tool_loops: int = 8,
 ) -> dict[str, Any]:
     msgs = list(messages or [])
@@ -168,6 +169,21 @@ def run_turn(
 
         msgs.append({"role": "assistant", "content": content})
 
+        write_tool_uses: list[dict[str, Any]] = []
+        if not auto_approve_writes and tool_uses:
+            for tu in tool_uses:
+                tool_name = tu.get("name")
+                tool_input = tu.get("input")
+                tool_use_id = tu.get("id")
+                if not isinstance(tool_name, str) or not isinstance(tool_use_id, str) or not isinstance(tool_input, dict):
+                    continue
+                if is_write_tool(tool_name):
+                    write_tool_uses.append(tu)
+
+        batch_approved: bool | None = None
+        if write_tool_uses and not auto_approve_writes and confirm_write_batch is not None:
+            batch_approved = bool(confirm_write_batch(write_tool_uses))
+
         result_blocks: list[dict[str, Any]] = []
         for tool_use in tool_uses:
             tool_name = tool_use.get("name")
@@ -180,7 +196,9 @@ def run_turn(
 
             if is_write_tool(tool_name) and not auto_approve_writes:
                 approved = False
-                if confirm_write is not None:
+                if batch_approved is not None:
+                    approved = batch_approved
+                elif confirm_write is not None:
                     approved = bool(confirm_write(tool_name, tool_input))
                 if not approved:
                     out = {"error": {"type": "CONFIRMATION_REQUIRED", "message": "Write tool call not approved"}}

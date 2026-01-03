@@ -26,6 +26,40 @@ def parse_rfc3339_datetime(value: str) -> dt.datetime:
     return parsed
 
 
+def parse_event_time(value: str, *, time_zone: str, is_end: bool) -> dt.datetime:
+    tz = ZoneInfo(time_zone)
+    v = value.strip()
+    if "T" in v:
+        return parse_rfc3339_datetime(v).astimezone(tz)
+    d = dt.date.fromisoformat(v)
+    t = dt.time(0, 0)
+    if is_end:
+        return dt.datetime.combine(d, t, tzinfo=tz)
+    return dt.datetime.combine(d, t, tzinfo=tz)
+
+
+def event_normalized_interval(event: dict[str, object], *, time_zone: str) -> Interval | None:
+    start_s = event.get("start")
+    end_s = event.get("end")
+    if not isinstance(start_s, str) or not isinstance(end_s, str):
+        return None
+    start = parse_event_time(start_s, time_zone=time_zone, is_end=False)
+    end = parse_event_time(end_s, time_zone=time_zone, is_end=True)
+    if end <= start:
+        return None
+    return Interval(start=start, end=end)
+
+
+def overlaps_any(event: dict[str, object], *, start_rfc3339: str, end_rfc3339: str, time_zone: str) -> bool:
+    tz = ZoneInfo(time_zone)
+    window_start = parse_rfc3339_datetime(start_rfc3339).astimezone(tz)
+    window_end = parse_rfc3339_datetime(end_rfc3339).astimezone(tz)
+    interval = event_normalized_interval(event, time_zone=time_zone)
+    if interval is None:
+        return False
+    return interval.start < window_end and window_start < interval.end
+
+
 def parse_hhmm(value: str) -> dt.time:
     value = value.strip()
     parts = value.split(":")
@@ -203,4 +237,3 @@ def suggest_slots(
             "max_suggestions": max_suggestions,
         },
     }
-

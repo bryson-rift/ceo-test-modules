@@ -19,6 +19,35 @@ def _first_video_entry_point(conference_data: object) -> str | None:
     return None
 
 
+def _dial_in_entry_points(conference_data: object) -> list[dict[str, object]]:
+    if not isinstance(conference_data, Mapping):
+        return []
+    entry_points = conference_data.get("entryPoints")
+    if not isinstance(entry_points, list):
+        return []
+    out: list[dict[str, object]] = []
+    for entry_point in entry_points:
+        if not isinstance(entry_point, Mapping):
+            continue
+        if entry_point.get("entryPointType") != "phone":
+            continue
+        uri = entry_point.get("uri")
+        if not isinstance(uri, str) or not uri:
+            continue
+        label = entry_point.get("label")
+        pin = entry_point.get("pin")
+        access_code = entry_point.get("accessCode")
+        out.append(
+            {
+                "uri": uri,
+                "label": label if isinstance(label, str) else None,
+                "pin": pin if isinstance(pin, str) else None,
+                "access_code": access_code if isinstance(access_code, str) else None,
+            }
+        )
+    return out
+
+
 def normalize_event(event: Mapping[str, object]) -> dict[str, object]:
     start_obj = event.get("start") if isinstance(event.get("start"), Mapping) else {}
     end_obj = event.get("end") if isinstance(event.get("end"), Mapping) else {}
@@ -65,6 +94,8 @@ def normalize_event(event: Mapping[str, object]) -> dict[str, object]:
     if not meet_link:
         meet_link = _first_video_entry_point(event.get("conferenceData"))
 
+    dial_in = _dial_in_entry_points(event.get("conferenceData"))
+
     return {
         "id": event.get("id") if isinstance(event.get("id"), str) else None,
         "summary": event.get("summary") if isinstance(event.get("summary"), str) else None,
@@ -77,10 +108,10 @@ def normalize_event(event: Mapping[str, object]) -> dict[str, object]:
         "attendees": attendees_out,
         "html_link": event.get("htmlLink") if isinstance(event.get("htmlLink"), str) else None,
         "meet_link": meet_link,
+        "meet_dial_in": dial_in,
         "recurring_event_id": event.get("recurringEventId")
         if isinstance(event.get("recurringEventId"), str)
         else None,
         "ical_uid": event.get("iCalUID") if isinstance(event.get("iCalUID"), str) else None,
         "updated": event.get("updated") if isinstance(event.get("updated"), str) else None,
     }
-

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from google.auth.transport.requests import Request
+from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
@@ -27,8 +28,21 @@ def load_credentials(
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
+            try:
+                creds.refresh(Request())
+            except RefreshError:
+                # Common case: token was minted with a narrower scope set and cannot be refreshed with new scopes.
+                # Fall back to a fresh OAuth flow to re-consent with the requested scopes.
+                creds = None
         else:
+            creds = None
+
+        if creds is None or not creds.valid:
+            if not credentials_path.exists():
+                raise FileNotFoundError(
+                    f"Google OAuth client file not found: {credentials_path}. "
+                    "Restore `credentials.json` (Desktop OAuth client) and rerun."
+                )
             flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), scopes)
             creds = flow.run_local_server(port=0)
 
@@ -37,4 +51,3 @@ def load_credentials(
         ensure_private_file(token_path)
 
     return creds
-
