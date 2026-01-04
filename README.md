@@ -2,6 +2,15 @@ ceo-test-modules
 
 Deterministic Google Calendar + Gmail CLI agents (typed tools + Claude tool-use) with traceable API calls.
 
+## Docs
+
+- Workflows playbook (how to operate + test): `docs/workflows_playbook.md`
+- Workflow build scope (what to build next): `docs/workflow_scope.md`
+- MCP/tooling design (how the CEO assistant should call modules): `docs/mcp_tooling_design.md`
+- Pepper integration seam (design notes): `docs/pepper_integration.md`
+- Calendar capabilities roadmap: `docs/gcal_capabilities.md`
+- Role prompt templates (future routing): `prompts/roles/README.md`
+
 ## Roadmap (Next Features)
 
 ### Shared Agent Core
