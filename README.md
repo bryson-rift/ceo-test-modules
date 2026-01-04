@@ -2,6 +2,40 @@ ceo-test-modules
 
 Google Calendar (v0) CLI + Claude tool-use template for deterministic, traceable Calendar API usage.
 
+## Roadmap (Next Features)
+
+### Shared Agent Core
+Goal: support multiple standalone “modules” (Calendar, Gmail, etc.) that share the same deterministic execution + tracing + approval patterns.
+
+- Extract a generic tool-use runner that accepts a tool registry (schemas + dispatch + write gating), instead of being hard-wired to Calendar tools.
+- Standardize the response contract across modules (stable JSON + human `assistant_text`) and enforce “output integrity” so tool results can’t be dropped in user-facing output.
+- Keep the existing “Pepper integration seam” pattern: `run_<module>_agent_turn(...)` returns `turn` + sanitized `google_api_calls` (or equivalent).
+
+### Gmail Agent (v0)
+Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low-level tool provider for the CEO assistant.
+
+**Deterministic tools (initial set)**
+- Read/query: search threads/messages, fetch a thread, fetch a message, list labels.
+- Compose/send: create draft, update draft, send draft, send message.
+- Mailbox actions: apply/remove labels, archive/unarchive, mark read/unread, star/unstar, delete/trash.
+- Attachments: list attachment metadata, download attachment bytes (explicit file path output + trace), extract text (best-effort, deterministic).
+
+**LLM workflows (prompt templates)**
+- Triage mode: classify + summarize new/important threads, propose actions.
+- Compose/reply mode: generate drafts with configurable tone and constraints; always show recipients + subject + body before sending.
+- Executive “briefing” mode: daily/weekly summaries of email themes, pending replies, and follow-ups.
+
+**Safety + approvals**
+- Require explicit confirmation before sending emails or performing bulk mailbox actions (batch approval supported).
+- Recipient safety: when a name is ambiguous, resolve via People/local cache and ask the user to choose before drafting/sending.
+- Allow “dry-run” outputs that generate drafts but do not send.
+
+**Memory integration hooks (for orchestrator)**
+- Emit structured extraction payloads (entities, companies, commitments, dates, tasks) suitable for ingestion into a memory graph (e.g., Zep), without bloating the CEO assistant’s context window.
+
+**OAuth scopes**
+- Define separate scope profiles (read-only, compose-only, full) similar to Calendar.
+
 **Setup**
 - Put your Google OAuth desktop app credentials at `credentials.json` (repo-local).
 - Install deps: `uv sync --all-extras`

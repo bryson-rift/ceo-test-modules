@@ -41,6 +41,8 @@ people_app.add_typer(people_segments_app, name="segments")
 
 ConsoleErr = Console(stderr=True)
 
+_EMAIL_LIKE_CHARS = set("@")
+
 
 def _env(name: str) -> str | None:
     v = os.getenv(name)
@@ -485,11 +487,160 @@ def _intent_from_tools(tool_calls: list[dict[str, Any]]) -> str:
         return "list_schedule"
     return "unknown"
 
+def _is_generic_assistant_text(text: str) -> bool:
+    t = " ".join((text or "").strip().lower().split())
+    if not t:
+        return True
+    return t in {
+        "anything else i can help with?",
+        "anything else i can help with",
+        "anything else?",
+        "anything else",
+    }
+
+
+def _assistant_text_has_email(text: str) -> bool:
+    # Minimal heuristic: if there is an '@' at all, assume there's an email-like string.
+    # This avoids regex complexity and is good enough for guarding "missing people result" cases.
+    return any(ch in _EMAIL_LIKE_CHARS for ch in (text or ""))
+
+
+def _summarize_people_matches(people_matches: list[dict[str, Any]], *, max_items: int = 5) -> str:
+    items: list[tuple[str, str]] = []
+    for p in people_matches:
+        if not isinstance(p, dict):
+            continue
+        email = p.get("email")
+        if not isinstance(email, str) or not email.strip():
+            continue
+        name = p.get("display_name")
+        label = name.strip() if isinstance(name, str) and name.strip() else email.strip()
+        items.append((label, email.strip()))
+
+    if not items:
+        return ""
+
+    items = items[: max(1, min(int(max_items), 10))]
+    if len(items) == 1:
+        label, email = items[0]
+        if label == email:
+            return f"Found: {email}"
+        return f"Found: {label} — {email}"
+
+    lines = ["I found these matches:"]
+    for i, (label, email) in enumerate(items, start=1):
+        if label == email:
+            lines.append(f"{i}. {email}")
+        else:
+            lines.append(f"{i}. {label} — {email}")
+    return "\n".join(lines)
+
+
+def _summarize_events(events: list[dict[str, Any]], *, max_items: int = 10) -> str:
+    items: list[str] = []
+    for e in events:
+        if not isinstance(e, dict):
+            continue
+        start = e.get("start")
+        end = e.get("end")
+        summary = e.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            title = summary.strip()
+        else:
+            title = "(No title)"
+        s = str(start) if start is not None else ""
+        en = str(end) if end is not None else ""
+        if s or en:
+            items.append(f"- {s} → {en}: {title}")
+        else:
+            items.append(f"- {title}")
+        if len(items) >= max(1, min(int(max_items), 50)):
+            break
+    if not items:
+        return ""
+    return "Here are the relevant events:\n" + "\n".join(items)
+
+
+def _summarize_slots(slots: list[dict[str, Any]], *, max_items: int = 5) -> str:
+    items: list[str] = []
+    for s in slots:
+        if not isinstance(s, dict):
+            continue
+        start = s.get("start")
+        end = s.get("end")
+        if start is None and end is None:
+            continue
+        items.append(f"- {start} → {end}")
+        if len(items) >= max(1, min(int(max_items), 20)):
+            break
+    if not items:
+        return ""
+    return "Suggested slots:\n" + "\n".join(items)
+
+
+def _ensure_assistant_text_integrity(*, assistant_text: str, data: dict[str, Any]) -> str:
+    """
+    Deterministic guardrail: if the model returns a generic "Anything else?" style response
+    while tool results contain actionable data, inject a minimal summary so the CLI is useful.
+    """
+    if not _is_generic_assistant_text(assistant_text):
+        # Still patch in missing people matches if the user-visible text doesn't include any email-like content.
+        people_matches = data.get("people_matches")
+        if isinstance(people_matches, list) and people_matches and not _assistant_text_has_email(assistant_text):
+            people_summary = _summarize_people_matches([p for p in people_matches if isinstance(p, dict)])
+            if people_summary:
+                return people_summary + "\n\n" + assistant_text.strip()
+        return assistant_text
+
+    parts: list[str] = []
+
+    people_matches = data.get("people_matches")
+    if isinstance(people_matches, list) and people_matches:
+        people_summary = _summarize_people_matches([p for p in people_matches if isinstance(p, dict)])
+        if people_summary:
+            parts.append(people_summary)
+
+    conflicts = data.get("conflicts")
+    if isinstance(conflicts, list) and conflicts:
+        conflicts_summary = _summarize_events([e for e in conflicts if isinstance(e, dict)], max_items=5)
+        if conflicts_summary:
+            parts.append("Conflicts found:\n" + "\n".join(conflicts_summary.splitlines()[1:]))
+
+    slots = data.get("suggested_slots")
+    if isinstance(slots, list) and slots:
+        slots_summary = _summarize_slots([s for s in slots if isinstance(s, dict)])
+        if slots_summary:
+            parts.append(slots_summary)
+
+    events = data.get("events")
+    if isinstance(events, list) and events:
+        events_summary = _summarize_events([e for e in events if isinstance(e, dict)], max_items=10)
+        if events_summary:
+            parts.append(events_summary)
+
+    created = data.get("created_event")
+    if isinstance(created, dict):
+        s = created.get("start")
+        en = created.get("end")
+        summary = created.get("summary")
+        meet = created.get("meet_link")
+        line = f"Created event: {summary or '(No title)'}"
+        if s or en:
+            line += f" ({s} → {en})"
+        if isinstance(meet, str) and meet.strip():
+            line += f" — Meet: {meet.strip()}"
+        parts.append(line)
+
+    if parts:
+        return "\n\n".join([p for p in parts if p.strip()]) + "\n\nAnything else I can help with?"
+
+    return assistant_text
 
 def _build_chat_response(
     *,
     conversation_id: str,
     turn_id: int,
+    user_input: str,
     assistant_text: str,
     time_zone: str,
     tool_calls: list[dict[str, Any]],
@@ -615,12 +766,14 @@ def _build_chat_response(
         if isinstance(tc_intent, str) and tc_intent:
             intent = tc_intent
 
+    assistant_text_final = _ensure_assistant_text_integrity(assistant_text=assistant_text, data=data)
+
     return {
         "ok": len(errors) == 0,
         "conversation_id": conversation_id,
         "turn_id": turn_id,
         "intent": intent,
-        "assistant_text": assistant_text,
+        "assistant_text": assistant_text_final,
         "time_zone": time_zone,
         "actions": actions,
         "data": data,
@@ -1436,6 +1589,7 @@ def ask(ctx: typer.Context, prompt: str = typer.Argument(...)) -> None:
         response_json = _build_chat_response(
             conversation_id=conversation_id,
             turn_id=turn_id,
+            user_input=user_input,
             assistant_text=turn["assistant_text"],
             time_zone=c.time_zone,
             tool_calls=turn["tool_calls"],
@@ -1572,6 +1726,7 @@ def chat(ctx: typer.Context) -> None:
         response_json = _build_chat_response(
             conversation_id=conversation_id,
             turn_id=turn_id,
+            user_input=user_input,
             assistant_text=turn["assistant_text"],
             time_zone=c.time_zone,
             tool_calls=turn["tool_calls"],

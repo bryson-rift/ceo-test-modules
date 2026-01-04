@@ -27,6 +27,7 @@ def build_base_system_prompt(
             f"Workday: {wd_start}-{wd_end}.",
             f"Lunch break (avoid scheduling): {l_start}-{l_end}.",
             "When scheduling, propose 3-5 options that avoid conflicts within the workday window.",
+            "When the user mentions an attendee by name without an email address, call People tools to resolve the email before asking the user to provide it.",
             "Return plain text to the user (no markdown tables).",
             "At the end of EVERY turn, call the tool `gcal_turn_control` with structured turn state:",
             "- state=needs_input if you need the user to answer a question (include follow_up_question).",
@@ -46,4 +47,3 @@ def append_system_prompt(base: str, appendix: str | None) -> str:
     if not appendix:
         return base
     return base + "\n\n" + "Additional context and preferences:\n" + appendix
-
