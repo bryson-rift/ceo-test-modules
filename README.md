@@ -76,14 +76,25 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - Get a thread (deterministic): `uv run ceo gmail threads get <thread_id>`
 - Trash a thread (deterministic, write-gated): `uv run ceo gmail threads trash <thread_id>`
 - Backfill message metadata to local JSONL (deterministic): `uv run ceo gmail ingest messages "newer_than:730d" --max-messages 5000`
+- Backfill message bodies to local JSONL (deterministic, size-limited): `uv run ceo gmail ingest bodies "newer_than:30d" --max-messages 500 --max-chars 50000`
+- Chunk ingested bodies for later embedding/extraction (deterministic, no network): `uv run ceo gmail extract chunks .secrets/<profile>/warehouse/gmail/message_bodies_v1.jsonl`
 - Ask (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl ask "summarize unread email from the last 2 days and propose replies"`
 - Chat (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl chat`
 - Default CEO/company preferences: `prompts/gmail_system_append.txt` is appended automatically (if present).
 - Override preferences: `uv run ceo gmail --system-append prompts/gmail_system_append.txt ask "draft a reply to the latest thread about <topic>"`
 
+### Warehouse (Foundational)
+Goal: ingest historical Gmail/Calendar data deterministically into a local “warehouse” so we can later run extraction + search without bloating the CEO assistant’s context.
+
+- Storage: `./.secrets/<profile>/warehouse/<module>/...` (gitignored)
+- Format: append-only JSONL with a `schema_version` per line (versioned, easy to migrate)
+- Reliability: checkpointing + optional dedupe so long backfills can resume safely
+- Derived artifacts: keep raw-ish data (message metadata/bodies) separate from derived data (entity/fact extractions, vectors, graphs)
+
 **People / Contacts (deterministic)**
 These commands let you validate the Google People API and local cache without involving the LLM.
 - Status (no network): `uv run ceo people status`
+- Optional: ingest Gmail correspondents into the local People store (no network): `uv run ceo gmail ingest people .secrets/<profile>/warehouse/gmail/messages_metadata_v1.jsonl`
 - Sync Google "Contacts" (a.k.a. "My Contacts") into local cache: `uv run ceo people sync --trace ./traces/people_sync.jsonl`
 - Sync Google "Other contacts" too (often the large list you see in the UI; requires extra scope + re-consent): `uv run ceo people sync --reset --include-other-contacts --max-pages 20 --page-size 200 --trace ./traces/people_sync.jsonl`
 - Search contacts: `uv run ceo people search "Don Mennie" --format pretty`

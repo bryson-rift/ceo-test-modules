@@ -200,6 +200,27 @@ class GmailClient:
             self._record(call)
             raise
 
+    def get_message_raw(self, *, message_id: str, format: str = "full", metadata_headers: list[str] | None = None) -> dict[str, Any]:
+        """
+        Return the raw Gmail message resource for deterministic ingestion/parsing.
+        """
+        call = GoogleApiCall(
+            endpoint="users.messages.get_raw",
+            params={"userId": self._user_id, "id": message_id, "format": format, "metadataHeaders": metadata_headers},
+        )
+        try:
+            kwargs: dict[str, Any] = {"userId": self._user_id, "id": message_id, "format": format}
+            if metadata_headers:
+                kwargs["metadataHeaders"] = metadata_headers
+            resp = self._service.users().messages().get(**kwargs).execute()
+            call.response_metadata = {"ok": True}
+            self._record(call)
+            return resp if isinstance(resp, dict) else {}
+        except HttpError as exc:
+            call.error = {"message": str(exc), "status": getattr(exc, "status_code", None)}
+            self._record(call)
+            raise
+
     def create_draft(
         self,
         *,

@@ -26,6 +26,8 @@ from ceo_test_modules.gmail_agent.runner import GmailAgentRuntimeConfig, run_gma
 from ceo_test_modules.gcal.auth import load_credentials
 from ceo_test_modules.gcal.api import GCalClient
 from ceo_test_modules.gmail.api import GmailClient
+from ceo_test_modules.gmail.body import extract_message_bodies
+from ceo_test_modules.gmail.extract import build_chunks_from_gmail_body_record, iter_jsonl_dicts
 from ceo_test_modules.gmail.ingest import iter_existing_message_ids, load_checkpoint, new_checkpoint, save_checkpoint, append_jsonl
 from ceo_test_modules.people.api import PeopleClient
 from ceo_test_modules.people.segments import segment_members, segment_summary
@@ -46,6 +48,8 @@ gmail_threads_app = typer.Typer(no_args_is_help=True)
 gmail_app.add_typer(gmail_threads_app, name="threads")
 gmail_ingest_app = typer.Typer(no_args_is_help=True)
 gmail_app.add_typer(gmail_ingest_app, name="ingest")
+gmail_extract_app = typer.Typer(no_args_is_help=True)
+gmail_app.add_typer(gmail_extract_app, name="extract")
 people_app = typer.Typer(no_args_is_help=True)
 app.add_typer(people_app, name="people")
 people_segments_app = typer.Typer(no_args_is_help=True)
@@ -2705,6 +2709,17 @@ def _default_gmail_ingest_checkpoint_path(*, profile: str) -> Path:
     return Path(".secrets") / profile / "warehouse" / "gmail" / "checkpoints" / "messages_checkpoint_v1.json"
 
 
+def _default_gmail_bodies_out_path(*, profile: str) -> Path:
+    return Path(".secrets") / profile / "warehouse" / "gmail" / "message_bodies_v1.jsonl"
+
+
+def _default_gmail_bodies_checkpoint_path(*, profile: str) -> Path:
+    return Path(".secrets") / profile / "warehouse" / "gmail" / "checkpoints" / "bodies_checkpoint_v1.json"
+
+def _default_gmail_chunks_out_path(*, profile: str) -> Path:
+    return Path(".secrets") / profile / "warehouse" / "gmail" / "chunks_v1.jsonl"
+
+
 @gmail_ingest_app.command("messages")
 def gmail_ingest_messages(
     ctx: typer.Context,
@@ -2840,6 +2855,319 @@ def gmail_ingest_messages(
                 "final_structured_summary": payload,
             }
         )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
+@gmail_ingest_app.command("bodies")
+def gmail_ingest_bodies(
+    ctx: typer.Context,
+    query: str = typer.Argument(..., help="Gmail search query, e.g. 'newer_than:30d'"),
+    out: Path | None = typer.Option(None, "--out", help="Output JSONL path for extracted bodies"),
+    checkpoint_path: Path | None = typer.Option(None, "--checkpoint-path"),
+    resume: bool = typer.Option(True, "--resume/--no-resume"),
+    dedupe: bool = typer.Option(True, "--dedupe/--no-dedupe"),
+    max_messages: int = typer.Option(2000, "--max-messages"),
+    page_size: int = typer.Option(100, "--page-size"),
+    include_spam_trash: bool = typer.Option(False, "--include-spam-trash/--no-include-spam-trash"),
+    max_chars: int = typer.Option(50_000, "--max-chars", help="Max characters per body (plain/html)"),
+) -> None:
+    """Backfill Gmail message bodies into JSONL (size-limited, deterministic)."""
+    c: GmailContext = ctx.obj
+    out_path = out or _default_gmail_bodies_out_path(profile=c.profile)
+    ckpt_path = checkpoint_path or _default_gmail_bodies_checkpoint_path(profile=c.profile)
+
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+
+    google_api_calls: list[dict[str, Any]] = []
+    gmail = GmailClient(credentials=creds, google_api_calls=google_api_calls, user_id=c.user_id)
+
+    existing_ids: set[str] = set()
+    if dedupe:
+        existing_ids = iter_existing_message_ids(out_path)
+
+    page_token: str | None = None
+    processed_so_far = 0
+    if resume:
+        ckpt = load_checkpoint(ckpt_path)
+        if ckpt is not None and ckpt.query == query and Path(ckpt.out_path) == out_path and ckpt.next_page_token:
+            page_token = ckpt.next_page_token
+            processed_so_far = ckpt.processed
+
+    fetched = 0
+    skipped = 0
+    page_size = max(1, min(int(page_size), 500))
+    max_messages = max(1, min(int(max_messages), 1_000_000))
+    max_chars = max(0, min(int(max_chars), 2_000_000))
+
+    default_headers = ["From", "To", "Cc", "Bcc", "Subject", "Date", "Message-Id", "In-Reply-To", "References"]
+
+    while fetched < max_messages:
+        listed = gmail.search_messages(
+            query=query,
+            max_results=min(page_size, max_messages - fetched),
+            page_token=page_token,
+            include_spam_trash=include_spam_trash,
+        )
+        msgs = listed.get("messages", [])
+        if not isinstance(msgs, list) or not msgs:
+            page_token = None
+            break
+
+        records: list[dict[str, Any]] = []
+        for m in msgs:
+            if fetched >= max_messages:
+                break
+            if not isinstance(m, dict):
+                continue
+            mid = m.get("id")
+            if not isinstance(mid, str) or not mid:
+                continue
+            if dedupe and mid in existing_ids:
+                skipped += 1
+                continue
+
+            raw = gmail.get_message_raw(message_id=mid, format="full")
+            meta_out = gmail.get_message(message_id=mid, format="metadata", metadata_headers=default_headers)
+            meta = meta_out.get("message") if isinstance(meta_out, dict) else None
+            if not isinstance(meta, dict):
+                meta = {"id": mid, "thread_id": m.get("thread_id")}
+
+            body = extract_message_bodies(raw, max_chars=max_chars)
+            records.append(
+                {
+                    "schema_version": "gmail_message_body_v1",
+                    "fetched_at_ms": now_epoch_ms(),
+                    "query": query,
+                    "id": mid,
+                    "thread_id": raw.get("threadId") if isinstance(raw.get("threadId"), str) else None,
+                    "message": meta,
+                    "body": body,
+                }
+            )
+            existing_ids.add(mid)
+            fetched += 1
+
+        if records:
+            append_jsonl(out_path, records)
+
+        page_token = listed.get("next_page_token") if isinstance(listed.get("next_page_token"), str) else None
+        processed_so_far += len(msgs)
+
+        save_checkpoint(
+            ckpt_path,
+            new_checkpoint(query=query, out_path=out_path, next_page_token=page_token, processed=processed_so_far),
+        )
+
+        if not page_token:
+            break
+
+    payload = {
+        "ok": True,
+        "intent": "search",
+        "time_zone": c.time_zone,
+        "data": {
+            "query": query,
+            "out_path": str(out_path),
+            "checkpoint_path": str(ckpt_path),
+            "resume": resume,
+            "dedupe": dedupe,
+            "page_size": page_size,
+            "include_spam_trash": include_spam_trash,
+            "max_chars": max_chars,
+            "fetched": fetched,
+            "skipped_existing": skipped,
+            "processed_messages_from_api": processed_so_far,
+            "next_page_token": page_token,
+        },
+        "errors": [],
+    }
+
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "gmail.ingest.bodies", "query": query},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
+def _parse_email_addresses(header_value: str) -> list[tuple[str | None, str]]:
+    # Returns (display_name, email) tuples.
+    from email.utils import getaddresses
+
+    pairs: list[tuple[str | None, str]] = []
+    for name, addr in getaddresses([header_value]):
+        email = (addr or "").strip()
+        if not email:
+            continue
+        display = (name or "").strip()
+        pairs.append((display if display else None, email))
+    return pairs
+
+
+@gmail_ingest_app.command("people")
+def gmail_ingest_people(
+    ctx: typer.Context,
+    in_path: Path = typer.Argument(..., help="Input JSONL from `ceo gmail ingest messages` or `ceo gmail ingest bodies`"),
+    max_records: int = typer.Option(1000000, "--max-records"),
+) -> None:
+    """Ingest correspondents from Gmail JSONL into the local People store (deterministic, no network)."""
+    c: GmailContext = ctx.obj
+    store = PeopleStore(path=c.people_store_path)
+
+    if not in_path.exists():
+        raise typer.BadParameter(f"Input file not found: {in_path}")
+
+    max_records = max(1, min(int(max_records), 10_000_000))
+    upserts: list[dict[str, Any]] = []
+    scanned = 0
+
+    import datetime as dt
+
+    for raw_line in in_path.read_text(encoding="utf-8").splitlines():
+        if scanned >= max_records:
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(rec, dict):
+            continue
+
+        msg = rec.get("message")
+        if not isinstance(msg, dict):
+            continue
+        headers = msg.get("headers")
+        if not isinstance(headers, dict):
+            continue
+
+        internal_date_ms = msg.get("internal_date_ms")
+        last_seen_iso: str | None = None
+        if isinstance(internal_date_ms, int) and internal_date_ms > 0:
+            last_seen_iso = dt.datetime.fromtimestamp(internal_date_ms / 1000, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+        for key in ("from", "to", "cc", "bcc", "reply_to"):
+            v = headers.get(key)
+            if not isinstance(v, str) or not v.strip():
+                continue
+            for display_name, email in _parse_email_addresses(v):
+                p: dict[str, Any] = {"email": email, "source": "gmail_seen"}
+                if display_name:
+                    p["display_name"] = display_name
+                if last_seen_iso:
+                    p["last_email_seen_at"] = last_seen_iso
+                upserts.append(p)
+
+        scanned += 1
+
+        if len(upserts) >= 1000:
+            store.upsert_many(upserts)
+            upserts = []
+
+    if upserts:
+        store.upsert_many(upserts)
+
+    payload = {
+        "ok": True,
+        "intent": "unknown",
+        "time_zone": c.time_zone,
+        "data": {
+            "input_path": str(in_path),
+            "records_scanned": scanned,
+            "people_store_path": str(c.people_store_path),
+            "stats": store.stats(),
+        },
+        "errors": [],
+    }
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+@gmail_extract_app.command("chunks")
+def gmail_extract_chunks(
+    ctx: typer.Context,
+    in_path: Path = typer.Argument(..., help="Input JSONL from `ceo gmail ingest bodies`"),
+    out: Path | None = typer.Option(None, "--out", help="Output JSONL path for chunks"),
+    dedupe: bool = typer.Option(True, "--dedupe/--no-dedupe"),
+    max_records: int = typer.Option(250_000, "--max-records", help="Max input JSONL records to scan"),
+    max_chunks: int = typer.Option(1_000_000, "--max-chunks", help="Max chunks to emit"),
+    max_chars_per_chunk: int = typer.Option(4000, "--max-chars-per-chunk"),
+) -> None:
+    """Chunk size-limited Gmail bodies JSONL for later embedding/extraction (deterministic, no network)."""
+    c: GmailContext = ctx.obj
+    out_path = out or _default_gmail_chunks_out_path(profile=c.profile)
+
+    if not in_path.exists():
+        raise typer.BadParameter(f"Input file not found: {in_path}")
+
+    max_records = max(1, min(int(max_records), 10_000_000))
+    max_chunks = max(1, min(int(max_chunks), 50_000_000))
+    max_chars_per_chunk = max(1, min(int(max_chars_per_chunk), 200_000))
+
+    existing_ids: set[str] = set()
+    if dedupe:
+        existing_ids = iter_existing_message_ids(out_path)
+
+    scanned = 0
+    emitted = 0
+    skipped_existing = 0
+    emitted_records: list[dict[str, Any]] = []
+
+    for rec in iter_jsonl_dicts(in_path):
+        if scanned >= max_records or emitted >= max_chunks:
+            break
+        scanned += 1
+
+        chunks = build_chunks_from_gmail_body_record(rec, max_chars_per_chunk=max_chars_per_chunk)
+        for chunk in chunks:
+            if emitted >= max_chunks:
+                break
+            cid = chunk.get("id")
+            if not isinstance(cid, str) or not cid:
+                continue
+            if dedupe and cid in existing_ids:
+                skipped_existing += 1
+                continue
+            chunk["fetched_at_ms"] = now_epoch_ms()
+            emitted_records.append(chunk)
+            existing_ids.add(cid)
+            emitted += 1
+
+        if len(emitted_records) >= 2000:
+            append_jsonl(out_path, emitted_records)
+            emitted_records = []
+
+    if emitted_records:
+        append_jsonl(out_path, emitted_records)
+
+    payload = {
+        "ok": True,
+        "intent": "unknown",
+        "time_zone": c.time_zone,
+        "data": {
+            "input_path": str(in_path),
+            "out_path": str(out_path),
+            "dedupe": dedupe,
+            "max_records": max_records,
+            "max_chunks": max_chunks,
+            "max_chars_per_chunk": max_chars_per_chunk,
+            "records_scanned": scanned,
+            "chunks_emitted": emitted,
+            "chunks_skipped_existing": skipped_existing,
+        },
+        "errors": [],
+    }
     _emit_gmail(c.format, payload, json_indent=c.json_indent)
 
 

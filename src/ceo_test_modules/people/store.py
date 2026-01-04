@@ -17,6 +17,7 @@ def _now_iso() -> str:
 def _normalize_email(email: str) -> str:
     return email.strip().lower()
 
+
 def _max_utc_z(a: str | None, b: str | None) -> str | None:
     if not a and not b:
         return None
@@ -103,6 +104,14 @@ class PeopleStore:
             try:
                 normalized_next = iso_to_utc_z(next_calendar_event_at, default_time_zone="UTC")
                 merged["next_calendar_event_at"] = _min_utc_z(merged.get("next_calendar_event_at"), normalized_next)
+            except Exception:  # noqa: BLE001
+                pass
+
+        last_email_seen_at = person.get("last_email_seen_at")
+        if isinstance(last_email_seen_at, str) and last_email_seen_at.strip():
+            try:
+                normalized_email_seen = iso_to_utc_z(last_email_seen_at, default_time_zone="UTC")
+                merged["last_email_seen_at"] = _max_utc_z(merged.get("last_email_seen_at"), normalized_email_seen)
             except Exception:  # noqa: BLE001
                 pass
 
