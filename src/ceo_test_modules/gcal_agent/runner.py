@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ceo_test_modules.claude.client import ClaudeMessagesClient, ClaudeSettings, run_turn
-from ceo_test_modules.gcal.tools import ToolRuntime
+from ceo_test_modules.gcal.tools import ToolRuntime, gcal_tool_registry
 
 
 ConfirmWrite = Callable[[str, dict[str, Any]], bool]
@@ -64,10 +64,10 @@ def run_gcal_agent_turn(
         system_prompt=system_prompt,
         user_input=user_input,
         messages=messages,
+        tool_registry=gcal_tool_registry(),
         tool_runtime=tool_rt,
         auto_approve_writes=auto_approve_writes,
         confirm_write=confirm_write,
         confirm_write_batch=confirm_write_batch,
     )
     return GcalAgentTurnResult(turn=turn, google_api_calls=google_api_calls)
-

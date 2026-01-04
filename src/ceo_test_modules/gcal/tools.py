@@ -10,6 +10,7 @@ from ceo_test_modules.gcal.scheduling import suggest_slots
 from ceo_test_modules.people.api import PeopleClient
 from ceo_test_modules.people.store import PeopleStore
 from ceo_test_modules.util.time import coerce_google_event_datetime_dict, ensure_rfc3339_datetime, iso_to_utc_z
+from ceo_test_modules.agent_core.tool_registry import SimpleToolRegistry, ToolRegistry
 
 
 READ_TOOL_NAMES = {
@@ -50,6 +51,13 @@ WRITE_TOOL_NAMES = {
 
 def is_write_tool(name: str) -> bool:
     return name in WRITE_TOOL_NAMES
+
+
+def gcal_tool_registry() -> ToolRegistry:
+    def _run(rt: ToolRuntime, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return run_tool(rt, name=name, payload=payload)
+
+    return SimpleToolRegistry(tool_schemas_fn=tool_schemas, is_write_tool_fn=is_write_tool, run_tool_fn=_run)
 
 
 def tool_schemas() -> list[dict[str, Any]]:

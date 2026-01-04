@@ -60,7 +60,17 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - Persist follow-ups (same session across multiple `ask` runs):
   - `uv run ceo gcal --session default ask "create a meeting after test meeting 1 tomorrow called test meeting 2"`
   - `uv run ceo gcal --session default ask "30 minutes"`
-  - Reset: `uv run ceo gcal --session default --session-reset ask "hi"`
+- Reset: `uv run ceo gcal --session default --session-reset ask "hi"`
+
+**Gmail (v0)**
+- First run will prompt OAuth consent for Gmail scopes (`gmail.modify` + `gmail.send`) if your token was previously Calendar-only.
+- List labels (deterministic): `uv run ceo gmail labels list`
+- Search threads (deterministic): `uv run ceo gmail threads search "newer_than:7d is:unread" --max-results 20`
+- Get a thread (deterministic): `uv run ceo gmail threads get <thread_id>`
+- Ask (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl ask "summarize unread email from the last 2 days and propose replies"`
+- Chat (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl chat`
+- Default CEO/company preferences: `prompts/gmail_system_append.txt` is appended automatically (if present).
+- Override preferences: `uv run ceo gmail --system-append prompts/gmail_system_append.txt ask "draft a reply to the latest thread about <topic>"`
 
 **People / Contacts (deterministic)**
 These commands let you validate the Google People API and local cache without involving the LLM.

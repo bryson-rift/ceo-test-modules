@@ -20,8 +20,12 @@ load_dotenv()
 
 from ceo_test_modules.gcal_agent.prompt import append_system_prompt, build_base_system_prompt
 from ceo_test_modules.gcal_agent.runner import GcalAgentRuntimeConfig, run_gcal_agent_turn
+from ceo_test_modules.gmail_agent.prompt import append_system_prompt as append_gmail_system_prompt
+from ceo_test_modules.gmail_agent.prompt import build_base_system_prompt as build_gmail_base_system_prompt
+from ceo_test_modules.gmail_agent.runner import GmailAgentRuntimeConfig, run_gmail_agent_turn
 from ceo_test_modules.gcal.auth import load_credentials
 from ceo_test_modules.gcal.api import GCalClient
+from ceo_test_modules.gmail.api import GmailClient
 from ceo_test_modules.people.api import PeopleClient
 from ceo_test_modules.people.segments import segment_members, segment_summary
 from ceo_test_modules.people.store import PeopleStore
@@ -33,6 +37,12 @@ from ceo_test_modules.util.trace import JsonlTraceWriter, now_epoch_ms
 app = typer.Typer(no_args_is_help=True)
 gcal_app = typer.Typer(no_args_is_help=True)
 app.add_typer(gcal_app, name="gcal")
+gmail_app = typer.Typer(no_args_is_help=True)
+app.add_typer(gmail_app, name="gmail")
+gmail_labels_app = typer.Typer(no_args_is_help=True)
+gmail_app.add_typer(gmail_labels_app, name="labels")
+gmail_threads_app = typer.Typer(no_args_is_help=True)
+gmail_app.add_typer(gmail_threads_app, name="threads")
 people_app = typer.Typer(no_args_is_help=True)
 app.add_typer(people_app, name="people")
 people_segments_app = typer.Typer(no_args_is_help=True)
@@ -299,6 +309,166 @@ def _render_pretty(payload: dict[str, Any]) -> None:
         if turn_control.get("state") == "needs_input" and isinstance(turn_control.get("follow_up_question"), str):
             console.print()
             console.print(f"Follow-up needed: {turn_control['follow_up_question']}")
+
+
+def _emit_gmail(format: str, payload: dict[str, Any], *, json_indent: int = 0) -> None:
+    if format == "json":
+        if json_indent and json_indent > 0:
+            typer.echo(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=json_indent))
+        else:
+            typer.echo(_safe_json(payload))
+        return
+
+    if format == "text":
+        assistant = payload.get("assistant_text")
+        if isinstance(assistant, str) and assistant.strip():
+            typer.echo(assistant.strip())
+        else:
+            typer.echo(_safe_json(payload))
+        return
+
+    if format == "pretty":
+        _render_pretty_gmail(payload)
+        return
+
+    raise typer.BadParameter("--format must be one of: json, text, pretty")
+
+
+def _render_pretty_gmail(payload: dict[str, Any]) -> None:
+    console = Console()
+    intent = payload.get("intent")
+    ok = payload.get("ok")
+    tz = payload.get("time_zone")
+    assistant = payload.get("assistant_text")
+    errors = payload.get("errors") or []
+
+    header = Table(show_header=False, box=None)
+    header.add_row("ok", str(ok))
+    header.add_row("intent", str(intent))
+    header.add_row("time_zone", str(tz))
+    console.print(header)
+
+    if isinstance(errors, list) and errors:
+        console.print()
+        table = Table(title="Errors")
+        table.add_column("Type")
+        table.add_column("Message")
+        for e in errors:
+            if not isinstance(e, dict):
+                continue
+            table.add_row(str(e.get("type") or "error"), str(e.get("message") or ""))
+        console.print(table)
+
+    if isinstance(assistant, str) and assistant.strip():
+        console.print()
+        console.print(assistant.strip())
+
+    data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        return
+
+    people_matches = data.get("people_matches") or []
+    if isinstance(people_matches, list) and people_matches:
+        console.print()
+        table = Table(title="People Matches")
+        table.add_column("Name")
+        table.add_column("Email")
+        table.add_column("Sources")
+        for p in people_matches:
+            if not isinstance(p, dict):
+                continue
+            sources = p.get("sources")
+            sources_s = ",".join([s for s in sources if isinstance(s, str)]) if isinstance(sources, list) else ""
+            table.add_row(str(p.get("display_name") or ""), str(p.get("email") or ""), sources_s)
+        console.print(table)
+
+    labels = data.get("labels") or []
+    if isinstance(labels, list) and labels:
+        console.print()
+        table = Table(title="Labels")
+        table.add_column("Id")
+        table.add_column("Name")
+        table.add_column("Type")
+        for l in labels:
+            if not isinstance(l, dict):
+                continue
+            table.add_row(str(l.get("id") or ""), str(l.get("name") or ""), str(l.get("type") or ""))
+        console.print(table)
+
+    threads = data.get("threads") or []
+    if isinstance(threads, list) and threads:
+        console.print()
+        table = Table(title="Threads")
+        table.add_column("Id")
+        table.add_column("Thread Id")
+        for t in threads:
+            if not isinstance(t, dict):
+                continue
+            table.add_row(str(t.get("id") or ""), str(t.get("thread_id") or ""))
+        console.print(table)
+
+    summaries = data.get("thread_summaries") or []
+    if isinstance(summaries, list) and summaries:
+        console.print()
+        table = Table(title=f"Thread Summaries ({len(summaries)})")
+        table.add_column("From")
+        table.add_column("Subject")
+        table.add_column("Date")
+        table.add_column("Snippet")
+        table.add_column("Thread Id")
+        for s in summaries:
+            if not isinstance(s, dict):
+                continue
+            table.add_row(
+                str(s.get("from") or ""),
+                str(s.get("subject") or ""),
+                str(s.get("date") or ""),
+                str(s.get("snippet") or ""),
+                str(s.get("thread_id") or ""),
+            )
+        console.print(table)
+
+    thread = data.get("thread")
+    if isinstance(thread, dict):
+        msgs = thread.get("messages") or []
+        if isinstance(msgs, list) and msgs:
+            console.print()
+            table = Table(title=f"Thread Messages ({len(msgs)})")
+            table.add_column("From")
+            table.add_column("To")
+            table.add_column("Subject")
+            table.add_column("Date")
+            table.add_column("Snippet")
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                headers = m.get("headers") if isinstance(m.get("headers"), dict) else {}
+                table.add_row(
+                    str(headers.get("from") or ""),
+                    str(headers.get("to") or ""),
+                    str(headers.get("subject") or ""),
+                    str(headers.get("date") or ""),
+                    str(m.get("snippet") or ""),
+                )
+            console.print(table)
+
+    sent = data.get("sent_message")
+    if isinstance(sent, dict):
+        headers = sent.get("headers") if isinstance(sent.get("headers"), dict) else {}
+        console.print()
+        table = Table(title="Sent Message")
+        table.add_column("Field")
+        table.add_column("Value")
+        table.add_row("to", str(headers.get("to") or ""))
+        table.add_row("subject", str(headers.get("subject") or ""))
+        table.add_row("id", str(sent.get("id") or ""))
+        table.add_row("thread_id", str(sent.get("thread_id") or ""))
+        console.print(table)
+
+    tc = data.get("turn_control")
+    if isinstance(tc, dict) and tc.get("state") == "needs_input" and isinstance(tc.get("follow_up_question"), str):
+        console.print()
+        console.print(f"Follow-up needed: {tc['follow_up_question']}")
 
 
 def _emit_people(format: str, payload: dict[str, Any], *, json_indent: int = 0) -> None:
@@ -781,6 +951,183 @@ def _build_chat_response(
     }
 
 
+def _gmail_intent_from_tools(tool_calls: list[dict[str, Any]]) -> str:
+    names = [c.get("name") for c in tool_calls if isinstance(c.get("name"), str)]
+    if any(n in ("gmail_send_draft", "gmail_send_message") for n in names):
+        return "send_email"
+    if "gmail_create_draft" in names:
+        return "draft_email"
+    if any(n in ("gmail_modify_thread_labels", "gmail_trash_thread") for n in names):
+        return "label"
+    if any(n in ("gmail_get_thread", "gmail_get_message") for n in names):
+        return "read_thread"
+    if "gmail_search_threads" in names:
+        return "search"
+    return "unknown"
+
+
+def _summarize_gmail_thread(thread: dict[str, Any]) -> str:
+    messages = thread.get("messages") or []
+    if not isinstance(messages, list) or not messages:
+        return ""
+    # Show the latest (last) message header summary when possible.
+    last = messages[-1] if isinstance(messages[-1], dict) else None
+    if not isinstance(last, dict):
+        return ""
+    headers = last.get("headers")
+    if not isinstance(headers, dict):
+        headers = {}
+    subj = headers.get("subject") or "(No subject)"
+    frm = headers.get("from") or ""
+    snippet = last.get("snippet") or ""
+    line = f"Latest message: {subj}"
+    if frm:
+        line += f" (from {frm})"
+    if snippet:
+        line += f"\nSnippet: {snippet}"
+    return line
+
+
+def _ensure_gmail_assistant_text_integrity(*, assistant_text: str, data: dict[str, Any]) -> str:
+    if not _is_generic_assistant_text(assistant_text):
+        people_matches = data.get("people_matches")
+        if isinstance(people_matches, list) and people_matches and not _assistant_text_has_email(assistant_text):
+            people_summary = _summarize_people_matches([p for p in people_matches if isinstance(p, dict)])
+            if people_summary:
+                return people_summary + "\n\n" + assistant_text.strip()
+        return assistant_text
+
+    parts: list[str] = []
+
+    people_matches = data.get("people_matches")
+    if isinstance(people_matches, list) and people_matches:
+        people_summary = _summarize_people_matches([p for p in people_matches if isinstance(p, dict)])
+        if people_summary:
+            parts.append(people_summary)
+
+    labels = data.get("labels")
+    if isinstance(labels, list) and labels:
+        parts.append(f"Labels returned: {len(labels)}")
+
+    threads = data.get("threads")
+    if isinstance(threads, list) and threads:
+        parts.append(f"Threads returned: {len(threads)}")
+
+    thread = data.get("thread")
+    if isinstance(thread, dict):
+        summary = _summarize_gmail_thread(thread)
+        if summary:
+            parts.append(summary)
+
+    sent = data.get("sent_message")
+    if isinstance(sent, dict):
+        headers = sent.get("headers") if isinstance(sent.get("headers"), dict) else {}
+        parts.append(f"Sent: {headers.get('subject') or '(No subject)'} to {headers.get('to') or ''}".strip())
+
+    if parts:
+        return "\n\n".join(parts) + "\n\nAnything else I can help with?"
+    return assistant_text
+
+
+def _build_gmail_chat_response(
+    *,
+    conversation_id: str,
+    turn_id: int,
+    user_input: str,
+    assistant_text: str,
+    time_zone: str,
+    tool_calls: list[dict[str, Any]],
+    tool_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    actions: list[dict[str, Any]] = []
+    data: dict[str, Any] = {"notes": []}
+    errors: list[dict[str, Any]] = []
+
+    result_ref_by_tool_use_id: dict[str, str] = {}
+    for i, tr in enumerate(tool_results, start=1):
+        tool_use_id = tr.get("tool_use_id")
+        if isinstance(tool_use_id, str):
+            result_ref_by_tool_use_id[tool_use_id] = f"tool_result_{i}"
+
+    for call in tool_calls:
+        tool_use_id = call.get("tool_use_id")
+        actions.append(
+            {
+                "type": "tool_call",
+                "tool": call.get("name"),
+                "input": call.get("input"),
+                "result_ref": result_ref_by_tool_use_id.get(tool_use_id, None) if isinstance(tool_use_id, str) else None,
+            }
+        )
+
+    for tr in tool_results:
+        out = tr.get("output")
+        tool_name = tr.get("name")
+        if tr.get("is_error") is True and isinstance(out, dict):
+            errors.append(out.get("error") if isinstance(out.get("error"), dict) else {"message": "tool_error"})
+            continue
+        if not isinstance(out, dict):
+            continue
+
+        if tool_name == "gmail_list_labels" and isinstance(out.get("labels"), list):
+            data["labels"] = out.get("labels")
+        if tool_name == "gmail_search_threads" and isinstance(out.get("threads"), list):
+            data["threads"] = out.get("threads")
+            if isinstance(out.get("next_page_token"), str):
+                data["next_page_token"] = out.get("next_page_token")
+        if tool_name == "gmail_search_thread_summaries" and isinstance(out.get("summaries"), list):
+            data["thread_summaries"] = out.get("summaries")
+            data["thread_summary_count"] = out.get("summary_count")
+            if isinstance(out.get("next_page_token"), str):
+                data["next_page_token"] = out.get("next_page_token")
+        if tool_name == "gmail_get_thread" and isinstance(out.get("thread"), dict):
+            data["thread"] = out.get("thread")
+        if tool_name == "gmail_get_message" and isinstance(out.get("message"), dict):
+            data["message"] = out.get("message")
+        if tool_name == "gmail_create_draft":
+            if isinstance(out.get("draft_id"), str):
+                data["draft_id"] = out.get("draft_id")
+            if isinstance(out.get("message"), dict):
+                data["draft_message"] = out.get("message")
+        if tool_name in ("gmail_send_draft", "gmail_send_message") and isinstance(out.get("sent_message"), dict):
+            data["sent_message"] = out.get("sent_message")
+        if tool_name in ("gmail_modify_thread_labels", "gmail_trash_thread") and isinstance(out.get("ok"), bool):
+            data.setdefault("actions_result", []).append(out)
+        if tool_name == "people_search" and isinstance(out.get("matches"), list):
+            data["people_matches"] = out.get("matches")
+            data["people_match_count"] = out.get("match_count")
+            if isinstance(out.get("notes"), list):
+                data.setdefault("notes", []).extend(out.get("notes") or [])
+        if tool_name == "people_search_other_contacts" and isinstance(out.get("matches"), list):
+            data["people_matches"] = out.get("matches")
+            data["people_match_count"] = out.get("match_count")
+            if isinstance(out.get("notes"), list):
+                data.setdefault("notes", []).extend(out.get("notes") or [])
+        if tool_name == "people_status" and isinstance(out.get("ok"), bool):
+            data["people_status"] = out
+        if tool_name == "gmail_turn_control":
+            data["turn_control"] = out
+
+    intent = _gmail_intent_from_tools(tool_calls)
+    if isinstance(data.get("turn_control"), dict):
+        tc_intent = data["turn_control"].get("intent")
+        if isinstance(tc_intent, str) and tc_intent:
+            intent = tc_intent
+
+    assistant_text_final = _ensure_gmail_assistant_text_integrity(assistant_text=assistant_text, data=data)
+    return {
+        "ok": len(errors) == 0,
+        "conversation_id": conversation_id,
+        "turn_id": turn_id,
+        "intent": intent,
+        "assistant_text": assistant_text_final,
+        "time_zone": time_zone,
+        "actions": actions,
+        "data": data,
+        "errors": errors,
+    }
+
+
 def _default_turn_control() -> dict[str, Any]:
     return {"state": "ready", "follow_up_question": None, "suggested_quick_replies": [], "end_session": False}
 
@@ -944,6 +1291,27 @@ def _summarize_write_action(tool_name: str, tool_input: dict[str, Any]) -> dict[
         if tool_name == "gcal_batch_patch_events" and isinstance(tool_input.get("event_patches"), list):
             count = str(len(tool_input["event_patches"]))
         return {"tool": tool_name, "summary": f"count={count}" if count else "", "start": "", "end": "", "event_id": ""}
+
+    if tool_name == "gmail_create_draft":
+        to = tool_input.get("to")
+        to_s = ",".join([x for x in to if isinstance(x, str)]) if isinstance(to, list) else ""
+        subj = s(tool_input.get("subject"))
+        return {"tool": tool_name, "summary": f"to={to_s[:60]} subj={subj[:60]}".strip(), "start": "", "end": "", "event_id": ""}
+    if tool_name == "gmail_send_message":
+        to = tool_input.get("to")
+        to_s = ",".join([x for x in to if isinstance(x, str)]) if isinstance(to, list) else ""
+        subj = s(tool_input.get("subject"))
+        return {"tool": tool_name, "summary": f"to={to_s[:60]} subj={subj[:60]}".strip(), "start": "", "end": "", "event_id": ""}
+    if tool_name == "gmail_send_draft":
+        return {"tool": tool_name, "summary": f"draft_id={s(tool_input.get('draft_id'))}", "start": "", "end": "", "event_id": ""}
+    if tool_name == "gmail_modify_thread_labels":
+        adds = tool_input.get("add_label_ids")
+        rems = tool_input.get("remove_label_ids")
+        add_n = len([x for x in adds if isinstance(x, str)]) if isinstance(adds, list) else 0
+        rem_n = len([x for x in rems if isinstance(x, str)]) if isinstance(rems, list) else 0
+        return {"tool": tool_name, "summary": f"add={add_n} remove={rem_n}", "start": "", "end": "", "event_id": s(tool_input.get("thread_id"))}
+    if tool_name == "gmail_trash_thread":
+        return {"tool": tool_name, "summary": "", "start": "", "end": "", "event_id": s(tool_input.get("thread_id"))}
     return {"tool": tool_name, "summary": "", "start": "", "end": "", "event_id": s(tool_input.get("event_id"))}
 
 
@@ -1072,6 +1440,109 @@ def gcal_callback(
         workday=_parse_hhmm_range(workday),
         lunch=_parse_hhmm_range(lunch),
         workweek_days=_parse_workweek(workweek),
+        format=format_final,
+        json_indent=json_indent,
+        trace_path=trace,
+        yes=yes,
+        people_enabled=bool(people),
+        people_include_other_contacts=bool(people_other_contacts),
+        people_store_path=people_store_path_final,
+        system_append_path=system_append,
+        no_system_append=no_system_append,
+        session=session,
+        session_path=session_path,
+        session_reset=session_reset,
+    )
+
+
+@dataclass
+class GmailContext:
+    profile: str
+    credentials_path: Path
+    token_path: Path
+    user_id: str
+    time_zone: str
+    format: str
+    json_indent: int
+    trace_path: Path | None
+    yes: bool
+    people_enabled: bool
+    people_include_other_contacts: bool
+    people_store_path: Path
+    system_append_path: Path | None
+    no_system_append: bool
+    session: str | None
+    session_path: Path | None
+    session_reset: bool
+
+
+@gmail_app.callback()
+def gmail_callback(
+    ctx: typer.Context,
+    profile: str = typer.Option(_env("CEO_GMAIL_PROFILE") or "default", "--profile"),
+    credentials_path: Path = typer.Option(
+        Path(_env("CEO_GMAIL_CREDENTIALS_PATH") or _env("CEO_GCAL_CREDENTIALS_PATH") or "credentials.json"),
+        "--credentials",
+    ),
+    token_path: Path | None = typer.Option(None, "--token-path"),
+    user_id: str = typer.Option(_env("CEO_GMAIL_USER_ID") or "me", "--user-id"),
+    tz: str = typer.Option(_env("CEO_GMAIL_TIME_ZONE") or _env("CEO_GCAL_TIME_ZONE") or "America/Los_Angeles", "--tz"),
+    format: str | None = typer.Option(None, "--format", help="Output format (default: pretty in TTY, json otherwise)"),
+    json_indent: int = typer.Option(0, "--json-indent", help="Indent JSON output for readability (0 = compact)"),
+    trace: Path | None = typer.Option(None, "--trace"),
+    yes: bool = typer.Option(False, "--yes"),
+    people: bool = typer.Option(
+        _env_bool("CEO_GOOGLE_PEOPLE") if _env_bool("CEO_GOOGLE_PEOPLE") is not None else True,
+        "--people/--no-people",
+        help="Enable Google People API (contacts) as an optional source for resolving names to emails.",
+    ),
+    people_other_contacts: bool = typer.Option(
+        _env_bool("CEO_PEOPLE_INCLUDE_OTHER_CONTACTS")
+        if _env_bool("CEO_PEOPLE_INCLUDE_OTHER_CONTACTS") is not None
+        else True,
+        "--people-other-contacts/--no-people-other-contacts",
+        help="If People is enabled, also include Google 'Other contacts' (auto-saved recipients). Requires contacts.other.readonly scope.",
+    ),
+    people_store_path: Path | None = typer.Option(
+        None,
+        "--people-store-path",
+        help="Path to local people store (derived from calendar + contacts); defaults to ./.secrets/<profile>/people.json",
+    ),
+    system_append: Path | None = typer.Option(
+        None,
+        "--system-append",
+        help="Path to a text file appended to the built-in system prompt (Gmail prefs, company context, style).",
+    ),
+    no_system_append: bool = typer.Option(
+        False,
+        "--no-system-append",
+        help="Disable loading any system prompt appendix (for baseline testing).",
+    ),
+    session: str | None = typer.Option(
+        None,
+        "--session",
+        help="Persist conversation state across multiple `ask` invocations (useful for follow-up answers).",
+    ),
+    session_path: Path | None = typer.Option(
+        None,
+        "--session-path",
+        help="Explicit path for session state JSON (overrides --session default path).",
+    ),
+    session_reset: bool = typer.Option(False, "--session-reset", help="Reset session state before running."),
+) -> None:
+    token_path_final = token_path or Path(
+        _env("CEO_GMAIL_TOKEN_PATH") or _env("CEO_GCAL_TOKEN_PATH") or _default_token_path(profile=profile)
+    )
+    people_store_path_final = people_store_path or Path(
+        _env("CEO_PEOPLE_STORE_PATH") or _default_people_store_path(profile=profile)
+    )
+    format_final = format or ("pretty" if sys.stdout.isatty() else "json")
+    ctx.obj = GmailContext(
+        profile=profile,
+        credentials_path=credentials_path,
+        token_path=token_path_final,
+        user_id=user_id,
+        time_zone=tz,
         format=format_final,
         json_indent=json_indent,
         trace_path=trace,
@@ -1521,6 +1992,47 @@ def _resolve_session_path(c: GcalContext) -> Path | None:
 
 def _load_or_init_session(c: GcalContext) -> tuple[Path | None, ConversationState | None]:
     path = _resolve_session_path(c)
+    if path is None:
+        return None, None
+    if c.session_reset and path.exists():
+        path.unlink()
+    state = load_conversation_state(path)
+    return path, state
+
+
+def _load_gmail_system_append(path: Path | None) -> str:
+    if path is None:
+        env_path = _env("CEO_GMAIL_SYSTEM_APPEND_PATH")
+        if env_path:
+            path = Path(env_path)
+    if path is None:
+        default_path = Path("prompts") / "gmail_system_append.txt"
+        if default_path.exists():
+            path = default_path
+    if path is None:
+        return ""
+    if not path.exists():
+        raise typer.BadParameter(f"System append file not found: {path}")
+    return path.read_text(encoding="utf-8").strip()
+
+
+def _resolve_gmail_session_path(c: GmailContext) -> Path | None:
+    if c.session_path is not None:
+        return c.session_path
+    session = c.session
+    if session is None:
+        env_session = _env("CEO_GMAIL_SESSION")
+        if env_session:
+            session = env_session
+    if not session:
+        return None
+    # Prevent collisions with Calendar sessions by prefixing the filename.
+    name = f"gmail_{session}"
+    return Path(_env("CEO_GMAIL_SESSION_PATH") or _default_session_path(profile=c.profile, session=name))
+
+
+def _load_or_init_gmail_session(c: GmailContext) -> tuple[Path | None, ConversationState | None]:
+    path = _resolve_gmail_session_path(c)
     if path is None:
         return None, None
     if c.session_reset and path.exists():
@@ -2058,3 +2570,350 @@ def suggest_slots_cmd(
             }
         )
     _emit(c.format, payload, json_indent=c.json_indent)
+
+
+def _gmail_system_prompt(*, time_zone: str) -> str:
+    return build_gmail_base_system_prompt(time_zone=time_zone)
+
+
+@gmail_labels_app.command("list")
+def gmail_labels_list(ctx: typer.Context) -> None:
+    """List Gmail labels (deterministic)."""
+    c: GmailContext = ctx.obj
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+    google_api_calls: list[dict[str, Any]] = []
+    gmail = GmailClient(credentials=creds, google_api_calls=google_api_calls, user_id=c.user_id)
+    out = gmail.list_labels()
+    payload = {"ok": True, "intent": "label", "time_zone": c.time_zone, "data": out, "errors": []}
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "gmail.labels.list"},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
+@gmail_threads_app.command("search")
+def gmail_threads_search(
+    ctx: typer.Context,
+    query: str = typer.Argument(..., help="Gmail query, e.g. 'newer_than:7d is:unread'"),
+    max_results: int = typer.Option(20, "--max-results"),
+) -> None:
+    """Search Gmail threads (deterministic)."""
+    c: GmailContext = ctx.obj
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+    google_api_calls: list[dict[str, Any]] = []
+    gmail = GmailClient(credentials=creds, google_api_calls=google_api_calls, user_id=c.user_id)
+    out = gmail.search_threads(query=query, max_results=max_results)
+    payload = {"ok": True, "intent": "search", "time_zone": c.time_zone, "data": out, "errors": []}
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "gmail.threads.search", "query": query, "max_results": max_results},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
+@gmail_threads_app.command("get")
+def gmail_threads_get(ctx: typer.Context, thread_id: str = typer.Argument(...)) -> None:
+    """Fetch a Gmail thread (deterministic)."""
+    c: GmailContext = ctx.obj
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+    google_api_calls: list[dict[str, Any]] = []
+    gmail = GmailClient(credentials=creds, google_api_calls=google_api_calls, user_id=c.user_id)
+    out = gmail.get_thread(thread_id=thread_id)
+    payload = {"ok": True, "intent": "read_thread", "time_zone": c.time_zone, "data": out, "errors": []}
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "gmail.threads.get", "thread_id": thread_id},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
+@gmail_threads_app.command("trash")
+def gmail_threads_trash(ctx: typer.Context, thread_id: str = typer.Argument(...)) -> None:
+    """Move a Gmail thread to trash (deterministic; requires confirmation unless --yes)."""
+    c: GmailContext = ctx.obj
+    if not _confirm_write("gmail_trash_thread", {"thread_id": thread_id}, yes=c.yes):
+        raise typer.BadParameter("Not approved")
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+    google_api_calls: list[dict[str, Any]] = []
+    gmail = GmailClient(credentials=creds, google_api_calls=google_api_calls, user_id=c.user_id)
+    out = gmail.trash_thread(thread_id=thread_id)
+    payload = {"ok": True, "intent": "label", "time_zone": c.time_zone, "data": out, "errors": []}
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "gmail.threads.trash", "thread_id": thread_id},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
+@gmail_app.command("ask")
+def gmail_ask(ctx: typer.Context, prompt: str = typer.Argument(...)) -> None:
+    """One-shot LLM-assisted Gmail query (write actions require confirmation unless --yes)."""
+    c: GmailContext = ctx.obj
+    api_key = _env("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise typer.BadParameter("ANTHROPIC_API_KEY is required for LLM commands")
+
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+
+    session_path_final, state = _load_or_init_gmail_session(c)
+    conversation_id = state.conversation_id if state else str(uuid.uuid4())
+    turn_id = (state.turn_id + 1) if state else 1
+
+    sys_prompt = _gmail_system_prompt(time_zone=c.time_zone)
+    append = "" if c.no_system_append else _load_gmail_system_append(c.system_append_path)
+    sys_prompt = append_gmail_system_prompt(sys_prompt, append)
+    model = _env("CLAUDE_MODEL") or "claude-3-5-haiku-20241022"
+
+    trace_writer = JsonlTraceWriter(c.trace_path) if c.trace_path else None
+
+    def confirm(name: str, payload: dict[str, Any]) -> bool:
+        return _confirm_write(name, payload, yes=c.yes)
+
+    def confirm_batch(tool_uses: list[dict[str, Any]]) -> bool:
+        return _confirm_write_batch(tool_uses, yes=c.yes)
+
+    messages = state.messages if state else None
+    user_input = prompt
+
+    runtime_cfg = GmailAgentRuntimeConfig(time_zone=c.time_zone, user_id=c.user_id, people_store_path=c.people_store_path)
+
+    while True:
+        result = run_gmail_agent_turn(
+            api_key=api_key,
+            credentials=creds,
+            model=model,
+            system_prompt=sys_prompt,
+            user_input=user_input,
+            messages=messages,
+            auto_approve_writes=c.yes,
+            confirm_write=confirm,
+            confirm_write_batch=confirm_batch,
+            runtime=runtime_cfg,
+        )
+        turn = result.turn
+        messages = turn["messages"]
+        google_api_calls = result.google_api_calls
+
+        response_json = _build_gmail_chat_response(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            user_input=user_input,
+            assistant_text=turn["assistant_text"],
+            time_zone=c.time_zone,
+            tool_calls=turn["tool_calls"],
+            tool_results=turn["tool_results"],
+        )
+        if "turn_control" not in response_json.get("data", {}):
+            response_json["data"]["turn_control"] = _infer_turn_control_from_text(turn["assistant_text"])
+        if "turn_control" not in response_json.get("data", {}):
+            response_json["data"]["turn_control"] = _infer_turn_control_from_text(turn["assistant_text"])
+
+        if trace_writer:
+            trace_writer.append(
+                {
+                    "conversation_id": conversation_id,
+                    "turn_id": turn_id,
+                    "timestamp_ms": now_epoch_ms(),
+                    "user_input": user_input,
+                    "claude_request": turn.get("claude_request"),
+                    "claude_response_raw": turn.get("claude_responses_raw"),
+                    "tool_calls": turn.get("tool_calls"),
+                    "tool_results": turn.get("tool_results"),
+                    "google_api_calls": google_api_calls,
+                    "final_assistant_text": turn.get("assistant_text"),
+                    "final_structured_summary": response_json,
+                }
+            )
+
+        if session_path_final is not None:
+            save_conversation_state(
+                session_path_final,
+                ConversationState(conversation_id=conversation_id, turn_id=turn_id, messages=messages),
+            )
+
+        _emit_gmail(c.format, response_json, json_indent=c.json_indent)
+
+        turn_control = response_json.get("data", {}).get("turn_control")
+        if isinstance(turn_control, dict) and (turn_control.get("end_session") is True or turn_control.get("state") == "done"):
+            break
+
+        is_interactive = sys.stdin.isatty() and c.format != "json"
+        if not is_interactive:
+            break
+
+        turn_control = response_json.get("data", {}).get("turn_control")
+        if not isinstance(turn_control, dict):
+            break
+        if turn_control.get("end_session") is True or turn_control.get("state") == "done":
+            break
+
+        follow_up = turn_control.get("follow_up_question")
+        prompt_text = follow_up.strip() if isinstance(follow_up, str) and follow_up.strip() else ""
+        try:
+            if prompt_text:
+                ConsoleErr.print(prompt_text)
+            elif not _assistant_already_asked_anything_else(response_json.get("assistant_text", "") or ""):
+                ConsoleErr.print("Anything else?")
+            user_input = typer.prompt("you")
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not user_input.strip():
+            continue
+        if _user_means_done(user_input):
+            break
+        turn_id += 1
+
+
+@gmail_app.command("chat")
+def gmail_chat(ctx: typer.Context) -> None:
+    """Interactive LLM-assisted Gmail chat."""
+    c: GmailContext = ctx.obj
+    api_key = _env("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise typer.BadParameter("ANTHROPIC_API_KEY is required for LLM commands")
+
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+
+    session_path_final, state = _load_or_init_gmail_session(c)
+    conversation_id = state.conversation_id if state else str(uuid.uuid4())
+    sys_prompt = _gmail_system_prompt(time_zone=c.time_zone)
+    append = "" if c.no_system_append else _load_gmail_system_append(c.system_append_path)
+    sys_prompt = append_gmail_system_prompt(sys_prompt, append)
+    model = _env("CLAUDE_MODEL") or "claude-3-5-haiku-20241022"
+    trace_writer = JsonlTraceWriter(c.trace_path) if c.trace_path else None
+
+    messages: list[dict[str, Any]] = list(state.messages) if state else []
+    turn_id = state.turn_id if state else 0
+
+    ConsoleErr.print(f"conversation_id={conversation_id}")
+    ConsoleErr.print("Type 'exit' to quit.")
+
+    runtime_cfg = GmailAgentRuntimeConfig(time_zone=c.time_zone, user_id=c.user_id, people_store_path=c.people_store_path)
+
+    while True:
+        try:
+            user_input = typer.prompt("you")
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not user_input.strip():
+            continue
+        if user_input.strip().lower() in {"exit", "quit"}:
+            break
+
+        turn_id += 1
+
+        def confirm(name: str, payload: dict[str, Any]) -> bool:
+            return _confirm_write(name, payload, yes=c.yes)
+
+        def confirm_batch(tool_uses: list[dict[str, Any]]) -> bool:
+            return _confirm_write_batch(tool_uses, yes=c.yes)
+
+        result = run_gmail_agent_turn(
+            api_key=api_key,
+            credentials=creds,
+            model=model,
+            system_prompt=sys_prompt,
+            user_input=user_input,
+            messages=messages,
+            auto_approve_writes=c.yes,
+            confirm_write=confirm,
+            confirm_write_batch=confirm_batch,
+            runtime=runtime_cfg,
+        )
+        turn = result.turn
+        messages = turn["messages"]
+        google_api_calls = result.google_api_calls
+
+        response_json = _build_gmail_chat_response(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            user_input=user_input,
+            assistant_text=turn["assistant_text"],
+            time_zone=c.time_zone,
+            tool_calls=turn["tool_calls"],
+            tool_results=turn["tool_results"],
+        )
+
+        if trace_writer:
+            trace_writer.append(
+                {
+                    "conversation_id": conversation_id,
+                    "turn_id": turn_id,
+                    "timestamp_ms": now_epoch_ms(),
+                    "user_input": user_input,
+                    "claude_request": turn.get("claude_request"),
+                    "claude_response_raw": turn.get("claude_responses_raw"),
+                    "tool_calls": turn.get("tool_calls"),
+                    "tool_results": turn.get("tool_results"),
+                    "google_api_calls": google_api_calls,
+                    "final_assistant_text": turn.get("assistant_text"),
+                    "final_structured_summary": response_json,
+                }
+            )
+
+        if session_path_final is not None:
+            save_conversation_state(
+                session_path_final,
+                ConversationState(conversation_id=conversation_id, turn_id=turn_id, messages=messages),
+            )
+
+        _emit_gmail(c.format, response_json, json_indent=c.json_indent)

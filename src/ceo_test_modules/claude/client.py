@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from ceo_test_modules.gcal.tools import is_write_tool, run_tool, tool_schemas
+from ceo_test_modules.agent_core.tool_registry import ToolRegistry
 from ceo_test_modules.util.trace import now_epoch_ms
 
 
@@ -96,6 +96,7 @@ def run_turn(
     system_prompt: str,
     user_input: str,
     messages: list[dict[str, Any]] | None,
+    tool_registry: ToolRegistry,
     tool_runtime: Any,
     auto_approve_writes: bool,
     confirm_write: Any | None,
@@ -105,7 +106,7 @@ def run_turn(
     msgs = list(messages or [])
     msgs.append({"role": "user", "content": [{"type": "text", "text": user_input}]})
 
-    tools = tool_schemas()
+    tools = tool_registry.tool_schemas()
     claude_request_base = {
         "model": settings.model,
         "max_tokens": settings.max_tokens,
@@ -177,7 +178,7 @@ def run_turn(
                 tool_use_id = tu.get("id")
                 if not isinstance(tool_name, str) or not isinstance(tool_use_id, str) or not isinstance(tool_input, dict):
                     continue
-                if is_write_tool(tool_name):
+                if tool_registry.is_write_tool(tool_name):
                     write_tool_uses.append(tu)
 
         batch_approved: bool | None = None
@@ -194,7 +195,7 @@ def run_turn(
 
             tool_calls.append({"name": tool_name, "tool_use_id": tool_use_id, "input": tool_input})
 
-            if is_write_tool(tool_name) and not auto_approve_writes:
+            if tool_registry.is_write_tool(tool_name) and not auto_approve_writes:
                 approved = False
                 if batch_approved is not None:
                     approved = batch_approved
@@ -214,7 +215,7 @@ def run_turn(
                     continue
 
             try:
-                out = run_tool(tool_runtime, name=tool_name, payload=tool_input)
+                out = tool_registry.run_tool(tool_runtime, name=tool_name, payload=tool_input)
                 tool_results.append({"name": tool_name, "tool_use_id": tool_use_id, "output": out, "is_error": False})
                 result_blocks.append(
                     {"type": "tool_result", "tool_use_id": tool_use_id, "content": json.dumps(out, ensure_ascii=False)}
