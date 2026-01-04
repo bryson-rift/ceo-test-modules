@@ -513,6 +513,7 @@ def _render_pretty_gmail(payload: dict[str, Any]) -> None:
         table.add_column("Date")
         table.add_column("Snippet")
         table.add_column("Thread Id")
+        table.add_column("Message Id")
         for s in summaries:
             if not isinstance(s, dict):
                 continue
@@ -522,6 +523,7 @@ def _render_pretty_gmail(payload: dict[str, Any]) -> None:
                 str(s.get("date") or ""),
                 str(s.get("snippet") or ""),
                 str(s.get("thread_id") or ""),
+                str(s.get("message_id") or ""),
             )
         console.print(table)
 
@@ -588,6 +590,7 @@ def _render_pretty_gmail(payload: dict[str, Any]) -> None:
             table.add_column("Subject")
             table.add_column("Date")
             table.add_column("Snippet")
+            table.add_column("Message Id")
             for m in msgs:
                 if not isinstance(m, dict):
                     continue
@@ -598,6 +601,7 @@ def _render_pretty_gmail(payload: dict[str, Any]) -> None:
                     str(headers.get("subject") or ""),
                     str(headers.get("date") or ""),
                     str(m.get("snippet") or ""),
+                    str(m.get("id") or ""),
                 )
             console.print(table)
 
