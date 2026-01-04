@@ -3187,6 +3187,43 @@ def gmail_threads_trash(ctx: typer.Context, thread_id: str = typer.Argument(...)
     _emit_gmail(c.format, payload, json_indent=c.json_indent)
 
 
+@gmail_threads_app.command("labels")
+def gmail_threads_labels(
+    ctx: typer.Context,
+    thread_id: str = typer.Argument(...),
+    add: list[str] = typer.Option(None, "--add", help="Label IDs to add (e.g., STARRED)"),
+    remove: list[str] = typer.Option(None, "--remove", help="Label IDs to remove (e.g., UNREAD, INBOX)"),
+) -> None:
+    """Modify labels on a thread (deterministic; requires --yes for non-interactive)."""
+    c: GmailContext = ctx.obj
+    if not _confirm_write("gmail_modify_thread_labels", {"thread_id": thread_id, "add": add, "remove": remove}, yes=c.yes):
+        raise typer.BadParameter("Not approved")
+
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+
+    google_api_calls: list[dict[str, Any]] = []
+    gmail = GmailClient(credentials=creds, google_api_calls=google_api_calls, user_id=c.user_id)
+    out = gmail.modify_thread_labels(thread_id=thread_id, add_label_ids=add or None, remove_label_ids=remove or None)
+    payload = {"ok": True, "intent": "label", "time_zone": c.time_zone, "data": out, "errors": []}
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "gmail.threads.labels", "thread_id": thread_id, "add": add, "remove": remove},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
 @gmail_drafts_app.command("create")
 def gmail_drafts_create(
     ctx: typer.Context,
