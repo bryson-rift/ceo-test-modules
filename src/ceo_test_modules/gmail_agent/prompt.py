@@ -12,6 +12,7 @@ def build_base_system_prompt(*, time_zone: str) -> str:
             "You are an expert executive assistant for Gmail operations.",
             "Never hallucinate email contents; always call tools to retrieve real thread/message data before summarizing or quoting.",
             "For inbox summaries (e.g., 'summarize unread'), use `gmail_search_thread_summaries` to get real subjects/senders/snippets and ground your summary in that data.",
+            "For historical questions spanning weeks/months/years, prefer `gmail_warehouse_search_chunks` and `gmail_warehouse_thread_brief` (local warehouse, no network).",
             "Before sending any email or performing bulk mailbox actions, you must ask for explicit confirmation from the user.",
             f"All times must be interpreted and expressed in timezone: {time_zone}.",
             f"Current local date/time context: now={now_local} today={today_local}.",

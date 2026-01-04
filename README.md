@@ -19,11 +19,13 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - Compose/send: create draft, send draft, send message (all write-gated).
 - Mailbox actions: modify thread labels (e.g., mark read/unread, archive), trash thread (write-gated).
 - Triage grounding: deterministic `gmail_search_thread_summaries` tool to summarize using real From/Subject/Snippet metadata.
+- Attachments (v0): list attachments for a message; download attachments to the local warehouse with a JSONL manifest.
+- Warehouse querying (v0): search local chunks, summarize threads, and build deterministic thread briefs (no network).
 
 **Next**
-- Attachments: list metadata, download bytes, extract text deterministically.
+- Attachment text extraction (deterministic) for common types.
 - More mailbox actions exposed as deterministic CLI commands (archive/unarchive, mark read/unread, star/unstar).
-- Thread/message snippet extraction helpers (e.g., plain-text body extraction with safety limits).
+- Entity/fact extraction JSONL suitable for Zep graph ingestion.
 
 **LLM workflows (prompt templates)**
 - Triage mode: classify + summarize new/important threads, propose actions.
@@ -56,6 +58,9 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 **Examples**
 - Run the CLI (recommended with uv): `uv run ceo --help`
 - List events: `uv run ceo gcal --format json events list --date 2026-01-03`
+- Backfill calendar events to local JSONL (deterministic): `uv run ceo gcal ingest events --lookback-days 730 --max-events 5000`
+- Search local calendar warehouse (no network): `uv run ceo gcal warehouse events-search "Project" --after 2025-01-01 --limit 20`
+- Optional: ingest attendees from calendar warehouse into People store (no network): `uv run ceo gcal ingest people .secrets/default/warehouse/gcal/events_v1.jsonl`
 - Chat (LLM): `uv run ceo gcal --trace ./traces/gcal.jsonl chat`
 - Ask (LLM): `uv run ceo gcal --trace ./traces/gcal.jsonl ask "what does my calendar look like for tomorrow?"`
 - Pretty output for humans (default in TTY): `uv run ceo gcal ask "what does my calendar look like for tomorrow?"`
@@ -82,6 +87,11 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
   - Other profiles:
     - `PROFILE=your_profile_name`
     - `uv run ceo gmail --profile "$PROFILE" extract chunks ".secrets/$PROFILE/warehouse/gmail/message_bodies_v1.jsonl"`
+- Search local Gmail chunks (no network): `uv run ceo gmail warehouse chunks-search "vendor" --after 2025-01-01 --limit 20`
+- Summarize top threads from chunks (no network): `uv run ceo gmail warehouse threads-summary --after 2025-01-01 --limit 50`
+- Thread brief from metadata warehouse (no network): `uv run ceo gmail warehouse thread-brief <thread_id>`
+- List attachments for a message (deterministic): `uv run ceo gmail attachments list <message_id>`
+- Download attachments for a message (deterministic): `uv run ceo gmail attachments download <message_id> --dry-run`
 - Ask (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl ask "summarize unread email from the last 2 days and propose replies"`
 - Chat (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl chat`
 - Default CEO/company preferences: `prompts/gmail_system_append.txt` is appended automatically (if present).

@@ -7,6 +7,7 @@ from typing import Any
 
 from ceo_test_modules.gcal.api import GCalClient
 from ceo_test_modules.gcal.scheduling import suggest_slots
+from ceo_test_modules.gcal.warehouse import search_events as warehouse_search_events
 from ceo_test_modules.people.api import PeopleClient
 from ceo_test_modules.people.store import PeopleStore
 from ceo_test_modules.util.time import coerce_google_event_datetime_dict, ensure_rfc3339_datetime, iso_to_utc_z
@@ -21,6 +22,7 @@ READ_TOOL_NAMES = {
     "gcal_list_calendars",
     "gcal_suggest_slots",
     "gcal_check_conflicts",
+    "gcal_warehouse_search_events",
     "gcal_turn_control",
     "people_search",
     "people_search_other_contacts",
@@ -99,6 +101,26 @@ def tool_schemas() -> list[dict[str, Any]]:
                     "max_results": {"type": "integer"},
                 },
                 "required": ["query_text"],
+            },
+        },
+        {
+            "name": "gcal_warehouse_search_events",
+            "description": (
+                "Search the local Calendar event warehouse (no network). "
+                "Use this for historical queries spanning months/years without hitting the Calendar API."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query_text": {"type": "string"},
+                    "attendee_email": {"type": "string"},
+                    "organizer_email": {"type": "string"},
+                    "after": {"type": "string"},
+                    "before": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "events_path": {"type": "string"},
+                },
+                "required": [],
             },
         },
         {
@@ -521,6 +543,7 @@ class ToolRuntime:
     default_calendar_id: str = "primary"
     default_time_zone: str = "UTC"
     people_store_path: Any | None = None
+    profile: str = "default"
     gcal: GCalClient = field(init=False)
     people: PeopleClient = field(init=False)
     people_store: PeopleStore | None = field(init=False, default=None)
@@ -601,6 +624,29 @@ def _time_zone(rt: ToolRuntime, payload: dict[str, Any]) -> str:
     return tz if isinstance(tz, str) and tz else rt.default_time_zone
 
 
+def _default_events_path(profile: str):
+    from pathlib import Path
+
+    return Path(".secrets") / profile / "warehouse" / "gcal" / "events_v1.jsonl"
+
+
+def _tool_gcal_warehouse_search_events(rt: ToolRuntime, payload: dict[str, Any]) -> dict[str, Any]:
+    from pathlib import Path
+
+    events_path = payload.get("events_path")
+    ep = Path(events_path) if isinstance(events_path, str) and events_path.strip() else _default_events_path(rt.profile)
+    return warehouse_search_events(
+        ep,
+        query_text=payload.get("query_text") if isinstance(payload.get("query_text"), str) else None,
+        attendee_email=payload.get("attendee_email") if isinstance(payload.get("attendee_email"), str) else None,
+        organizer_email=payload.get("organizer_email") if isinstance(payload.get("organizer_email"), str) else None,
+        after=payload.get("after") if isinstance(payload.get("after"), str) else None,
+        before=payload.get("before") if isinstance(payload.get("before"), str) else None,
+        time_zone=rt.default_time_zone,
+        limit=int(payload.get("limit", 50) or 50),
+    )
+
+
 def run_tool(rt: ToolRuntime, *, name: str, payload: dict[str, Any]) -> dict[str, Any]:
     handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
         "gcal_list_events": lambda p: rt.gcal.list_events(
@@ -618,6 +664,7 @@ def run_tool(rt: ToolRuntime, *, name: str, payload: dict[str, Any]) -> dict[str
             time_max_rfc3339=p.get("time_max_rfc3339"),
             max_results=int(p["max_results"]) if p.get("max_results") is not None else None,
         ),
+        "gcal_warehouse_search_events": lambda p: _tool_gcal_warehouse_search_events(rt, p),
         "gcal_freebusy_query": lambda p: rt.gcal.freebusy_query(
             time_min_rfc3339=str(p["time_min_rfc3339"]),
             time_max_rfc3339=str(p["time_max_rfc3339"]),

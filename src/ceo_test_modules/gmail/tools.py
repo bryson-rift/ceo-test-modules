@@ -5,6 +5,8 @@ from typing import Any
 
 from ceo_test_modules.agent_core.tool_registry import SimpleToolRegistry, ToolRegistry
 from ceo_test_modules.gmail.api import GmailClient
+from ceo_test_modules.gmail.warehouse import search_chunks as warehouse_search_chunks
+from ceo_test_modules.gmail.warehouse import thread_brief as warehouse_thread_brief
 from ceo_test_modules.people.api import PeopleClient
 from ceo_test_modules.people.store import PeopleStore
 
@@ -15,6 +17,8 @@ READ_TOOL_NAMES = {
     "gmail_search_thread_summaries",
     "gmail_get_thread",
     "gmail_get_message",
+    "gmail_warehouse_search_chunks",
+    "gmail_warehouse_thread_brief",
     "gmail_turn_control",
     # People helpers (optional)
     "people_search",
@@ -72,6 +76,39 @@ def tool_schemas() -> list[dict[str, Any]]:
             "name": "gmail_get_message",
             "description": "Fetch a Gmail message by message_id (normalized).",
             "input_schema": {"type": "object", "properties": {"message_id": {"type": "string"}}, "required": ["message_id"]},
+        },
+        {
+            "name": "gmail_warehouse_search_chunks",
+            "description": (
+                "Search the local Gmail chunks warehouse (no network). "
+                "Use this for historical questions spanning months/years without hitting the Gmail API."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query_text": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "after": {"type": "string"},
+                    "before": {"type": "string"},
+                    "from_email": {"type": "string"},
+                    "from_domain": {"type": "string"},
+                    "to_email": {"type": "string"},
+                    "to_domain": {"type": "string"},
+                    "subject_contains": {"type": "string"},
+                    "has_attachments": {"type": "boolean"},
+                    "chunks_path": {"type": "string"},
+                },
+                "required": [],
+            },
+        },
+        {
+            "name": "gmail_warehouse_thread_brief",
+            "description": "Build a compact deterministic view of a thread from local warehouse metadata (no network).",
+            "input_schema": {
+                "type": "object",
+                "properties": {"thread_id": {"type": "string"}, "messages_path": {"type": "string"}},
+                "required": ["thread_id"],
+            },
         },
         {
             "name": "gmail_create_draft",
@@ -200,6 +237,8 @@ class ToolRuntime:
     google_api_calls: list[dict[str, Any]] | None = None
     user_id: str = "me"
     people_store_path: Any | None = None
+    profile: str = "default"
+    time_zone: str = "UTC"
     gmail: GmailClient = field(init=False)
     people: PeopleClient = field(init=False)
     people_store: PeopleStore | None = field(init=False, default=None)
@@ -221,6 +260,18 @@ def gmail_tool_registry() -> ToolRegistry:
         return run_tool(rt, name=name, payload=payload)
 
     return SimpleToolRegistry(tool_schemas_fn=tool_schemas, is_write_tool_fn=is_write_tool, run_tool_fn=_run)
+
+
+def _default_chunks_path(profile: str):
+    from pathlib import Path
+
+    return Path(".secrets") / profile / "warehouse" / "gmail" / "chunks_v1.jsonl"
+
+
+def _default_messages_path(profile: str):
+    from pathlib import Path
+
+    return Path(".secrets") / profile / "warehouse" / "gmail" / "messages_metadata_v1.jsonl"
 
 
 def _tool_people_status(rt: ToolRuntime) -> dict[str, Any]:
@@ -270,6 +321,36 @@ def _tool_people_search(rt: ToolRuntime, payload: dict[str, Any], *, other_conta
     if rt.people_store is not None and remote_matches:
         rt.people_store.upsert_many([p for p in remote_matches if isinstance(p, dict)])
     return {"matches": merged, "match_count": len(merged)}
+
+
+def _tool_gmail_warehouse_search_chunks(rt: ToolRuntime, payload: dict[str, Any]) -> dict[str, Any]:
+    from pathlib import Path
+
+    chunks_path = payload.get("chunks_path")
+    cp = Path(chunks_path) if isinstance(chunks_path, str) and chunks_path.strip() else _default_chunks_path(rt.profile)
+    return warehouse_search_chunks(
+        cp,
+        query_text=payload.get("query_text") if isinstance(payload.get("query_text"), str) else None,
+        from_email=payload.get("from_email") if isinstance(payload.get("from_email"), str) else None,
+        from_domain=payload.get("from_domain") if isinstance(payload.get("from_domain"), str) else None,
+        to_email=payload.get("to_email") if isinstance(payload.get("to_email"), str) else None,
+        to_domain=payload.get("to_domain") if isinstance(payload.get("to_domain"), str) else None,
+        subject_contains=payload.get("subject_contains") if isinstance(payload.get("subject_contains"), str) else None,
+        has_attachments=payload.get("has_attachments") if isinstance(payload.get("has_attachments"), bool) else None,
+        after=payload.get("after") if isinstance(payload.get("after"), str) else None,
+        before=payload.get("before") if isinstance(payload.get("before"), str) else None,
+        time_zone=rt.time_zone,
+        limit=int(payload.get("limit", 50) or 50),
+    )
+
+
+def _tool_gmail_warehouse_thread_brief(rt: ToolRuntime, payload: dict[str, Any]) -> dict[str, Any]:
+    from pathlib import Path
+
+    thread_id = str(payload["thread_id"])
+    messages_path = payload.get("messages_path")
+    mp = Path(messages_path) if isinstance(messages_path, str) and messages_path.strip() else _default_messages_path(rt.profile)
+    return warehouse_thread_brief(mp, thread_id=thread_id)
 
 
 def run_tool(rt: ToolRuntime, *, name: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -322,6 +403,10 @@ def run_tool(rt: ToolRuntime, *, name: str, payload: dict[str, Any]) -> dict[str
         return rt.gmail.get_thread(thread_id=str(payload["thread_id"]))
     if name == "gmail_get_message":
         return rt.gmail.get_message(message_id=str(payload["message_id"]))
+    if name == "gmail_warehouse_search_chunks":
+        return _tool_gmail_warehouse_search_chunks(rt, payload)
+    if name == "gmail_warehouse_thread_brief":
+        return _tool_gmail_warehouse_thread_brief(rt, payload)
     if name == "gmail_create_draft":
         return rt.gmail.create_draft(
             to=list(payload.get("to") or []),

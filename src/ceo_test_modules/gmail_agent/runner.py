@@ -16,6 +16,7 @@ class GmailAgentRuntimeConfig:
     time_zone: str
     user_id: str = "me"
     people_store_path: Any | None = None
+    profile: str = "default"
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,8 @@ def run_gmail_agent_turn(
         google_api_calls=google_api_calls,
         user_id=runtime.user_id,
         people_store_path=runtime.people_store_path,
+        profile=runtime.profile,
+        time_zone=runtime.time_zone,
     )
 
     turn = run_turn(
@@ -63,4 +66,3 @@ def run_gmail_agent_turn(
         confirm_write_batch=confirm_write_batch,
     )
     return GmailAgentTurnResult(turn=turn, google_api_calls=google_api_calls)
-

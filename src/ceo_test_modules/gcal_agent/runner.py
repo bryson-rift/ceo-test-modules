@@ -16,6 +16,7 @@ class GcalAgentRuntimeConfig:
     default_calendar_id: str
     default_time_zone: str
     people_store_path: Any | None = None
+    profile: str = "default"
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ def run_gcal_agent_turn(
         default_calendar_id=runtime.default_calendar_id,
         default_time_zone=runtime.default_time_zone,
         people_store_path=runtime.people_store_path,
+        profile=runtime.profile,
     )
 
     turn = run_turn(

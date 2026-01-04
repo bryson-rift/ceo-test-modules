@@ -23,7 +23,7 @@ def test_build_chunks_from_gmail_body_record() -> None:
         "id": "m1",
         "thread_id": "t1",
         "query": "newer_than:1d",
-        "message": {"headers": {"from": "A <a@example.com>", "subject": "Hello"}},
+        "message": {"headers": {"from": "A <a@example.com>", "subject": "Hello"}, "internal_date_ms": 123, "attachments": []},
         "body": {"plain": "Para 1 a@example.com\n\nPara 2 https://example.com"},
     }
     chunks = build_chunks_from_gmail_body_record(rec, max_chars_per_chunk=40)
@@ -32,5 +32,7 @@ def test_build_chunks_from_gmail_body_record() -> None:
     assert chunks[0]["message_id"] == "m1"
     assert chunks[0]["thread_id"] == "t1"
     assert chunks[0]["text_type"] == "plain"
+    assert chunks[0]["internal_date_ms"] == 123
+    assert chunks[0]["has_attachments"] is False
     assert chunks[0]["extracted"]["emails"] == ["a@example.com"]
     assert chunks[1]["extracted"]["urls"] == ["https://example.com"]

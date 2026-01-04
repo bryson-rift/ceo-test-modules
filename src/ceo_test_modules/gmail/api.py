@@ -379,3 +379,24 @@ class GmailClient:
             call.error = {"message": str(exc), "status": getattr(exc, "status_code", None)}
             self._record(call)
             raise
+
+    def get_attachment(self, *, message_id: str, attachment_id: str) -> dict[str, Any]:
+        call = GoogleApiCall(
+            endpoint="users.messages.attachments.get",
+            params={"userId": self._user_id, "messageId": message_id, "id": attachment_id},
+        )
+        try:
+            resp = (
+                self._service.users()
+                .messages()
+                .attachments()
+                .get(userId=self._user_id, messageId=message_id, id=attachment_id)
+                .execute()
+            )
+            call.response_metadata = {"ok": True}
+            self._record(call)
+            return resp if isinstance(resp, dict) else {}
+        except HttpError as exc:
+            call.error = {"message": str(exc), "status": getattr(exc, "status_code", None)}
+            self._record(call)
+            raise

@@ -19,6 +19,7 @@ def build_base_system_prompt(
         [
             "You are an expert executive assistant for Google Calendar operations.",
             "Never hallucinate events; always call tools to read real calendar data before summarizing.",
+            "For historical questions spanning weeks/months/years, prefer `gcal_warehouse_search_events` (local warehouse, no network).",
             f"All times must be interpreted and expressed in timezone: {time_zone}.",
             f"Current local date/time context: now={now_local} today={today_local}.",
             "Interpret relative dates (today/tomorrow/next week) using the provided current local date/time context; do not ask the user for today's date.",

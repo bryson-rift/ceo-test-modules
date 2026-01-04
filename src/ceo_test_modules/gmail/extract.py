@@ -126,6 +126,9 @@ def build_chunks_from_gmail_body_record(
 
     msg = record.get("message") if isinstance(record.get("message"), Mapping) else {}
     headers = msg.get("headers") if isinstance(msg.get("headers"), Mapping) else {}
+    internal_date_ms = msg.get("internal_date_ms") if isinstance(msg.get("internal_date_ms"), int) else None
+    attachments = msg.get("attachments") if isinstance(msg.get("attachments"), list) else []
+    has_attachments = bool(attachments)
 
     body = record.get("body") if isinstance(record.get("body"), Mapping) else {}
     plain = body.get("plain") if isinstance(body.get("plain"), str) else ""
@@ -157,6 +160,8 @@ def build_chunks_from_gmail_body_record(
                 "text_type": text_type,
                 "text": chunk,
                 "message_headers": dict(headers) if isinstance(headers, Mapping) else {},
+                "internal_date_ms": internal_date_ms,
+                "has_attachments": has_attachments,
                 "extracted": extracted,
             }
         )
