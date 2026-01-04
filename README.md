@@ -1,24 +1,29 @@
 ceo-test-modules
 
-Google Calendar (v0) CLI + Claude tool-use template for deterministic, traceable Calendar API usage.
+Deterministic Google Calendar + Gmail CLI agents (typed tools + Claude tool-use) with traceable API calls.
 
 ## Roadmap (Next Features)
 
 ### Shared Agent Core
 Goal: support multiple standalone “modules” (Calendar, Gmail, etc.) that share the same deterministic execution + tracing + approval patterns.
 
-- Extract a generic tool-use runner that accepts a tool registry (schemas + dispatch + write gating), instead of being hard-wired to Calendar tools.
+- Implemented: generic tool-use runner that accepts a tool registry (schemas + dispatch + write gating), used by both Calendar + Gmail.
 - Standardize the response contract across modules (stable JSON + human `assistant_text`) and enforce “output integrity” so tool results can’t be dropped in user-facing output.
 - Keep the existing “Pepper integration seam” pattern: `run_<module>_agent_turn(...)` returns `turn` + sanitized `google_api_calls` (or equivalent).
 
 ### Gmail Agent (v0)
 Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low-level tool provider for the CEO assistant.
 
-**Deterministic tools (initial set)**
-- Read/query: search threads/messages, fetch a thread, fetch a message, list labels.
-- Compose/send: create draft, update draft, send draft, send message.
-- Mailbox actions: apply/remove labels, archive/unarchive, mark read/unread, star/unstar, delete/trash.
-- Attachments: list attachment metadata, download attachment bytes (explicit file path output + trace), extract text (best-effort, deterministic).
+**Implemented (v0)**
+- Read/query: list labels, search threads, fetch a thread, fetch a message (via tools).
+- Compose/send: create draft, send draft, send message (all write-gated).
+- Mailbox actions: modify thread labels (e.g., mark read/unread, archive), trash thread (write-gated).
+- Triage grounding: deterministic `gmail_search_thread_summaries` tool to summarize using real From/Subject/Snippet metadata.
+
+**Next**
+- Attachments: list metadata, download bytes, extract text deterministically.
+- More mailbox actions exposed as deterministic CLI commands (archive/unarchive, mark read/unread, star/unstar).
+- Thread/message snippet extraction helpers (e.g., plain-text body extraction with safety limits).
 
 **LLM workflows (prompt templates)**
 - Triage mode: classify + summarize new/important threads, propose actions.
@@ -43,8 +48,10 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - Optionally pin model: `export CLAUDE_MODEL=...`
 
 **Token storage**
-- Default: `./.secrets/<profile>/token.json` (gitignored)
-- Override: `--token-path ...` or `CEO_GCAL_TOKEN_PATH=...`
+- Default (both gcal + gmail): `./.secrets/<profile>/token.json` (gitignored)
+- Override:
+  - Calendar: `--token-path ...` or `CEO_GCAL_TOKEN_PATH=...`
+  - Gmail: `--token-path ...` or `CEO_GMAIL_TOKEN_PATH=...` (falls back to `CEO_GCAL_TOKEN_PATH`)
 
 **Examples**
 - Run the CLI (recommended with uv): `uv run ceo --help`
@@ -67,6 +74,7 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - List labels (deterministic): `uv run ceo gmail labels list`
 - Search threads (deterministic): `uv run ceo gmail threads search "newer_than:7d is:unread" --max-results 20`
 - Get a thread (deterministic): `uv run ceo gmail threads get <thread_id>`
+- Trash a thread (deterministic, write-gated): `uv run ceo gmail threads trash <thread_id>`
 - Ask (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl ask "summarize unread email from the last 2 days and propose replies"`
 - Chat (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl chat`
 - Default CEO/company preferences: `prompts/gmail_system_append.txt` is appended automatically (if present).

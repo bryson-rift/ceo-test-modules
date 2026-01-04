@@ -1,7 +1,7 @@
 [project]
 name = "ceo-test-modules"
 version = "0.1.0"
-description = "Add your description here"
+description = "Deterministic Google Calendar + Gmail CLI agents (typed tools + traceable API calls)"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
