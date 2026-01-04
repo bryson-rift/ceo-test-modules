@@ -75,6 +75,7 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - Search threads (deterministic): `uv run ceo gmail threads search "newer_than:7d is:unread" --max-results 20`
 - Get a thread (deterministic): `uv run ceo gmail threads get <thread_id>`
 - Trash a thread (deterministic, write-gated): `uv run ceo gmail threads trash <thread_id>`
+- Backfill message metadata to local JSONL (deterministic): `uv run ceo gmail ingest messages "newer_than:730d" --max-messages 5000`
 - Ask (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl ask "summarize unread email from the last 2 days and propose replies"`
 - Chat (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl chat`
 - Default CEO/company preferences: `prompts/gmail_system_append.txt` is appended automatically (if present).

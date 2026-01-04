@@ -99,6 +99,69 @@ class GmailClient:
             self._record(call)
             raise
 
+    def search_messages(
+        self,
+        *,
+        query: str,
+        max_results: int = 100,
+        page_token: str | None = None,
+        include_spam_trash: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Search Gmail messages using Gmail query syntax and return message ids + thread ids.
+        Use this for backfill/export/ingestion workflows where message-level iteration is required.
+        """
+        max_results = max(1, min(int(max_results), 500))
+        call = GoogleApiCall(
+            endpoint="users.messages.list",
+            params={
+                "userId": self._user_id,
+                "q": query,
+                "maxResults": max_results,
+                "pageToken": page_token,
+                "includeSpamTrash": include_spam_trash,
+            },
+        )
+        try:
+            resp = (
+                self._service.users()
+                .messages()
+                .list(
+                    userId=self._user_id,
+                    q=query,
+                    maxResults=max_results,
+                    pageToken=page_token,
+                    includeSpamTrash=include_spam_trash,
+                )
+                .execute()
+            )
+            msgs = resp.get("messages", [])
+            out: list[dict[str, Any]] = []
+            if isinstance(msgs, list):
+                for m in msgs:
+                    if not isinstance(m, Mapping):
+                        continue
+                    mid = m.get("id") if isinstance(m.get("id"), str) else None
+                    tid = m.get("threadId") if isinstance(m.get("threadId"), str) else None
+                    if mid:
+                        out.append({"id": mid, "thread_id": tid})
+            call.response_metadata = {
+                "items_count": len(out),
+                "nextPageToken": resp.get("nextPageToken"),
+                "resultSizeEstimate": resp.get("resultSizeEstimate"),
+            }
+            self._record(call)
+            return {
+                "messages": out,
+                "message_count": len(out),
+                "next_page_token": resp.get("nextPageToken"),
+                "result_size_estimate": resp.get("resultSizeEstimate"),
+            }
+        except HttpError as exc:
+            call.error = {"message": str(exc), "status": getattr(exc, "status_code", None)}
+            self._record(call)
+            raise
+
     def get_thread(self, *, thread_id: str, format: str = "full", metadata_headers: list[str] | None = None) -> dict[str, Any]:
         call = GoogleApiCall(
             endpoint="users.threads.get",
