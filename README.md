@@ -50,7 +50,9 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - Optionally pin model: `export CLAUDE_MODEL=...`
 
 **Token storage**
-- Default (both gcal + gmail): `./.secrets/default/token.json` (gitignored)
+- Default:
+  - Calendar: `./.secrets/default/gcal_token.json` (gitignored; falls back to legacy `token.json` if present)
+  - Gmail: `./.secrets/default/gmail_token.json` (gitignored; falls back to legacy `token.json` if present)
 - Override:
   - Calendar: `--token-path ...` or `CEO_GCAL_TOKEN_PATH=...`
   - Gmail: `--token-path ...` or `CEO_GMAIL_TOKEN_PATH=...` (falls back to `CEO_GCAL_TOKEN_PATH`)

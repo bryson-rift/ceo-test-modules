@@ -26,7 +26,16 @@ def load_credentials(
     if token_path.exists():
         creds = Credentials.from_authorized_user_file(str(token_path), scopes)
 
-    if not creds or not creds.valid:
+    def has_required_scopes(c: Credentials | None) -> bool:
+        if c is None:
+            return False
+        try:
+            return bool(c.has_scopes(scopes))
+        except Exception:  # noqa: BLE001
+            # Be conservative; force re-consent if we can't verify scope coverage.
+            return False
+
+    if not creds or not creds.valid or not has_required_scopes(creds):
         if creds and creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
@@ -37,7 +46,7 @@ def load_credentials(
         else:
             creds = None
 
-        if creds is None or not creds.valid:
+        if creds is None or not creds.valid or not has_required_scopes(creds):
             if not credentials_path.exists():
                 raise FileNotFoundError(
                     f"Google OAuth client file not found: {credentials_path}. "

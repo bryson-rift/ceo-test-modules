@@ -1368,6 +1368,22 @@ def _user_means_done(user_input: str) -> bool:
 def _default_token_path(*, profile: str) -> Path:
     return Path(".secrets") / profile / "token.json"
 
+def _default_gcal_token_path(*, profile: str) -> Path:
+    return Path(".secrets") / profile / "gcal_token.json"
+
+
+def _default_gmail_token_path(*, profile: str) -> Path:
+    return Path(".secrets") / profile / "gmail_token.json"
+
+
+def _choose_token_path(*, profile: str, preferred: Path) -> Path:
+    legacy = _default_token_path(profile=profile)
+    if preferred.exists():
+        return preferred
+    if legacy.exists():
+        return legacy
+    return preferred
+
 def _default_session_path(*, profile: str, session: str) -> Path:
     return Path(".secrets") / profile / "sessions" / f"{session}.json"
 
@@ -1614,7 +1630,9 @@ def gcal_callback(
     ),
     session_reset: bool = typer.Option(False, "--session-reset", help="Reset session state before running."),
 ) -> None:
-    token_path_final = token_path or Path(_env("CEO_GCAL_TOKEN_PATH") or _default_token_path(profile=profile))
+    token_path_final = token_path or Path(
+        _env("CEO_GCAL_TOKEN_PATH") or _choose_token_path(profile=profile, preferred=_default_gcal_token_path(profile=profile))
+    )
     people_store_path_final = people_store_path or Path(
         _env("CEO_PEOPLE_STORE_PATH") or _default_people_store_path(profile=profile)
     )
@@ -1719,7 +1737,9 @@ def gmail_callback(
     session_reset: bool = typer.Option(False, "--session-reset", help="Reset session state before running."),
 ) -> None:
     token_path_final = token_path or Path(
-        _env("CEO_GMAIL_TOKEN_PATH") or _env("CEO_GCAL_TOKEN_PATH") or _default_token_path(profile=profile)
+        _env("CEO_GMAIL_TOKEN_PATH")
+        or _env("CEO_GCAL_TOKEN_PATH")
+        or _choose_token_path(profile=profile, preferred=_default_gmail_token_path(profile=profile))
     )
     people_store_path_final = people_store_path or Path(
         _env("CEO_PEOPLE_STORE_PATH") or _default_people_store_path(profile=profile)
@@ -1776,7 +1796,9 @@ def people_callback(
         help="If enabled (default), consent includes Calendar scope too so the same token works for gcal + people.",
     ),
 ) -> None:
-    token_path_final = token_path or Path(_env("CEO_GCAL_TOKEN_PATH") or _default_token_path(profile=profile))
+    token_path_final = token_path or Path(
+        _env("CEO_GCAL_TOKEN_PATH") or _choose_token_path(profile=profile, preferred=_default_gcal_token_path(profile=profile))
+    )
     people_store_path_final = people_store_path or Path(
         _env("CEO_PEOPLE_STORE_PATH") or _default_people_store_path(profile=profile)
     )
