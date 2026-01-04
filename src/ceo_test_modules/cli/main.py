@@ -62,6 +62,8 @@ gmail_labels_app = typer.Typer(no_args_is_help=True)
 gmail_app.add_typer(gmail_labels_app, name="labels")
 gmail_threads_app = typer.Typer(no_args_is_help=True)
 gmail_app.add_typer(gmail_threads_app, name="threads")
+gmail_drafts_app = typer.Typer(no_args_is_help=True)
+gmail_app.add_typer(gmail_drafts_app, name="drafts")
 gmail_attachments_app = typer.Typer(no_args_is_help=True)
 gmail_app.add_typer(gmail_attachments_app, name="attachments")
 gmail_ingest_app = typer.Typer(no_args_is_help=True)
@@ -3185,6 +3187,95 @@ def gmail_threads_trash(ctx: typer.Context, thread_id: str = typer.Argument(...)
     _emit_gmail(c.format, payload, json_indent=c.json_indent)
 
 
+@gmail_drafts_app.command("create")
+def gmail_drafts_create(
+    ctx: typer.Context,
+    to: list[str] = typer.Option(..., "--to"),
+    subject: str = typer.Option(..., "--subject"),
+    body_text: str | None = typer.Option(None, "--body-text"),
+    body_html: str | None = typer.Option(None, "--body-html"),
+    cc: list[str] = typer.Option(None, "--cc"),
+    bcc: list[str] = typer.Option(None, "--bcc"),
+    thread_id: str | None = typer.Option(None, "--thread-id"),
+    in_reply_to: str | None = typer.Option(None, "--in-reply-to"),
+    references: list[str] = typer.Option(None, "--references"),
+) -> None:
+    """Create a Gmail draft (deterministic; no send). Requires --yes for non-interactive."""
+    c: GmailContext = ctx.obj
+    if not _confirm_write(
+        "gmail_create_draft",
+        {"to": to, "cc": cc, "bcc": bcc, "subject": subject, "thread_id": thread_id},
+        yes=c.yes,
+    ):
+        raise typer.BadParameter("Not approved")
+
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+
+    google_api_calls: list[dict[str, Any]] = []
+    gmail = GmailClient(credentials=creds, google_api_calls=google_api_calls, user_id=c.user_id)
+    out = gmail.create_draft(
+        to=to,
+        subject=subject,
+        body_text=body_text,
+        body_html=body_html,
+        cc=cc or None,
+        bcc=bcc or None,
+        thread_id=thread_id,
+        in_reply_to=in_reply_to,
+        references=references or None,
+    )
+    payload = {"ok": True, "intent": "draft_email", "time_zone": c.time_zone, "data": out, "errors": []}
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "gmail.drafts.create", "to": to, "subject": subject},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
+@gmail_drafts_app.command("send")
+def gmail_drafts_send(ctx: typer.Context, draft_id: str = typer.Argument(...)) -> None:
+    """Send a Gmail draft (deterministic). Requires --yes for non-interactive."""
+    c: GmailContext = ctx.obj
+    if not _confirm_write("gmail_send_draft", {"draft_id": draft_id}, yes=c.yes):
+        raise typer.BadParameter("Not approved")
+
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+
+    google_api_calls: list[dict[str, Any]] = []
+    gmail = GmailClient(credentials=creds, google_api_calls=google_api_calls, user_id=c.user_id)
+    out = gmail.send_draft(draft_id=draft_id)
+    payload = {"ok": True, "intent": "send_email", "time_zone": c.time_zone, "data": out, "errors": []}
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "gmail.drafts.send", "draft_id": draft_id},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
 @gmail_attachments_app.command("list")
 def gmail_attachments_list(ctx: typer.Context, message_id: str = typer.Argument(...)) -> None:
     """List attachments for a Gmail message (deterministic)."""
@@ -3365,7 +3456,18 @@ def _default_gmail_bodies_checkpoint_path(*, profile: str) -> Path:
     return Path(".secrets") / profile / "warehouse" / "gmail" / "checkpoints" / "bodies_checkpoint_v1.json"
 
 def _default_gmail_chunks_out_path(*, profile: str) -> Path:
-    return Path(".secrets") / profile / "warehouse" / "gmail" / "chunks_v1.jsonl"
+    return Path(".secrets") / profile / "warehouse" / "gmail" / "chunks_v2.jsonl"
+
+
+def _default_gmail_chunks_search_path(*, profile: str) -> Path:
+    """
+    Prefer the latest chunks file if present, but fall back to older versions.
+    """
+    v2 = Path(".secrets") / profile / "warehouse" / "gmail" / "chunks_v2.jsonl"
+    if v2.exists():
+        return v2
+    v1 = Path(".secrets") / profile / "warehouse" / "gmail" / "chunks_v1.jsonl"
+    return v1
 
 def _default_gmail_messages_out_path(*, profile: str) -> Path:
     return Path(".secrets") / profile / "warehouse" / "gmail" / "messages_metadata_v1.jsonl"
@@ -3846,7 +3948,7 @@ def gmail_warehouse_chunks_search(
 ) -> None:
     """Deterministically search local Gmail chunks (no network)."""
     c: GmailContext = ctx.obj
-    chunks = chunks_path or _default_gmail_chunks_out_path(profile=c.profile)
+    chunks = chunks_path or _default_gmail_chunks_search_path(profile=c.profile)
     out = gmail_warehouse_search_chunks(
         chunks,
         query_text=query_text,
@@ -3875,7 +3977,7 @@ def gmail_warehouse_threads_summary_cmd(
 ) -> None:
     """Summarize threads using local chunk warehouse (no network)."""
     c: GmailContext = ctx.obj
-    chunks = chunks_path or _default_gmail_chunks_out_path(profile=c.profile)
+    chunks = chunks_path or _default_gmail_chunks_search_path(profile=c.profile)
     out = gmail_warehouse_threads_summary(chunks, after=after, before=before, time_zone=c.time_zone, limit=limit)
     payload = {"ok": True, "intent": "search", "time_zone": c.time_zone, "data": out, "errors": []}
     _emit_gmail(c.format, payload, json_indent=c.json_indent)

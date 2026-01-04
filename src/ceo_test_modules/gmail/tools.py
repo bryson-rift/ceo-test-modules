@@ -265,6 +265,9 @@ def gmail_tool_registry() -> ToolRegistry:
 def _default_chunks_path(profile: str):
     from pathlib import Path
 
+    v2 = Path(".secrets") / profile / "warehouse" / "gmail" / "chunks_v2.jsonl"
+    if v2.exists():
+        return v2
     return Path(".secrets") / profile / "warehouse" / "gmail" / "chunks_v1.jsonl"
 
 

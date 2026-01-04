@@ -151,7 +151,7 @@ def build_chunks_from_gmail_body_record(
         )
         out.append(
             {
-                "schema_version": "gmail_chunk_v1",
+                "schema_version": "gmail_chunk_v2",
                 "id": chunk_id,
                 "message_id": mid,
                 "thread_id": thread_id,
