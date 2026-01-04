@@ -48,7 +48,7 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - Optionally pin model: `export CLAUDE_MODEL=...`
 
 **Token storage**
-- Default (both gcal + gmail): `./.secrets/<profile>/token.json` (gitignored)
+- Default (both gcal + gmail): `./.secrets/default/token.json` (gitignored)
 - Override:
   - Calendar: `--token-path ...` or `CEO_GCAL_TOKEN_PATH=...`
   - Gmail: `--token-path ...` or `CEO_GMAIL_TOKEN_PATH=...` (falls back to `CEO_GCAL_TOKEN_PATH`)
@@ -77,7 +77,11 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - Trash a thread (deterministic, write-gated): `uv run ceo gmail threads trash <thread_id>`
 - Backfill message metadata to local JSONL (deterministic): `uv run ceo gmail ingest messages "newer_than:730d" --max-messages 5000`
 - Backfill message bodies to local JSONL (deterministic, size-limited): `uv run ceo gmail ingest bodies "newer_than:30d" --max-messages 500 --max-chars 50000`
-- Chunk ingested bodies for later embedding/extraction (deterministic, no network): `uv run ceo gmail extract chunks .secrets/<profile>/warehouse/gmail/message_bodies_v1.jsonl`
+- Chunk ingested bodies for later embedding/extraction (deterministic, no network):
+  - Default profile: `uv run ceo gmail extract chunks .secrets/default/warehouse/gmail/message_bodies_v1.jsonl`
+  - Other profiles:
+    - `PROFILE=your_profile_name`
+    - `uv run ceo gmail --profile "$PROFILE" extract chunks ".secrets/$PROFILE/warehouse/gmail/message_bodies_v1.jsonl"`
 - Ask (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl ask "summarize unread email from the last 2 days and propose replies"`
 - Chat (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl chat`
 - Default CEO/company preferences: `prompts/gmail_system_append.txt` is appended automatically (if present).
@@ -86,7 +90,7 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 ### Warehouse (Foundational)
 Goal: ingest historical Gmail/Calendar data deterministically into a local “warehouse” so we can later run extraction + search without bloating the CEO assistant’s context.
 
-- Storage: `./.secrets/<profile>/warehouse/<module>/...` (gitignored)
+- Storage: `./.secrets/PROFILE_NAME/warehouse/MODULE_NAME/...` (gitignored; defaults to `default`)
 - Format: append-only JSONL with a `schema_version` per line (versioned, easy to migrate)
 - Reliability: checkpointing + optional dedupe so long backfills can resume safely
 - Derived artifacts: keep raw-ish data (message metadata/bodies) separate from derived data (entity/fact extractions, vectors, graphs)
@@ -94,7 +98,7 @@ Goal: ingest historical Gmail/Calendar data deterministically into a local “wa
 **People / Contacts (deterministic)**
 These commands let you validate the Google People API and local cache without involving the LLM.
 - Status (no network): `uv run ceo people status`
-- Optional: ingest Gmail correspondents into the local People store (no network): `uv run ceo gmail ingest people .secrets/<profile>/warehouse/gmail/messages_metadata_v1.jsonl`
+- Optional: ingest Gmail correspondents into the local People store (no network): `uv run ceo gmail ingest people .secrets/default/warehouse/gmail/messages_metadata_v1.jsonl`
 - Sync Google "Contacts" (a.k.a. "My Contacts") into local cache: `uv run ceo people sync --trace ./traces/people_sync.jsonl`
 - Sync Google "Other contacts" too (often the large list you see in the UI; requires extra scope + re-consent): `uv run ceo people sync --reset --include-other-contacts --max-pages 20 --page-size 200 --trace ./traces/people_sync.jsonl`
 - Search contacts: `uv run ceo people search "Don Mennie" --format pretty`
@@ -105,9 +109,9 @@ These commands let you validate the Google People API and local cache without in
 - Segment members as JSON: `uv run ceo people segments members recency_0_30d --limit 5 --format json`
 
 Notes:
-- The People cache is stored at `./.secrets/<profile>/people.json` by default.
+- The People cache is stored at `./.secrets/default/people.json` by default.
 - If you previously consented without `contacts.other.readonly`, add that scope by deleting your token and re-running sync:
-  - `rm .secrets/<profile>/token.json` then re-run `uv run ceo people sync --include-other-contacts ...`
+  - `rm .secrets/default/token.json` then re-run `uv run ceo people sync --include-other-contacts ...`
 - `ceo people ...` defaults to including Calendar scope too so the same `token.json` works for both Calendar + People.
   - If you want People-only consent, use `--no-include-calendar-scope` (you may need to re-consent later for Calendar).
 

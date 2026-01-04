@@ -472,6 +472,39 @@ def _render_pretty_gmail(payload: dict[str, Any]) -> None:
         table.add_row("thread_id", str(sent.get("thread_id") or ""))
         console.print(table)
 
+    # Job-style summaries (ingest/extract)
+    job_keys = [
+        "query",
+        "input_path",
+        "out_path",
+        "checkpoint_path",
+        "resume",
+        "dedupe",
+        "page_size",
+        "include_spam_trash",
+        "max_chars",
+        "max_messages",
+        "fetched",
+        "skipped_existing",
+        "processed_messages_from_api",
+        "next_page_token",
+        "max_records",
+        "max_chunks",
+        "max_chars_per_chunk",
+        "records_scanned",
+        "chunks_emitted",
+        "chunks_skipped_existing",
+    ]
+    if any(k in data for k in job_keys):
+        console.print()
+        table = Table(title="Job Summary")
+        table.add_column("Field")
+        table.add_column("Value")
+        for k in job_keys:
+            if k in data:
+                table.add_row(k, str(data.get(k)))
+        console.print(table)
+
     tc = data.get("turn_control")
     if isinstance(tc, dict) and tc.get("state") == "needs_input" and isinstance(tc.get("follow_up_question"), str):
         console.print()
