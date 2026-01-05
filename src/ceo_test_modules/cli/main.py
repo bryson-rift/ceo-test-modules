@@ -34,9 +34,10 @@ from ceo_test_modules.gcal.ingest import (
 )
 from ceo_test_modules.gcal.warehouse import search_events as gcal_warehouse_search_events
 from ceo_test_modules.gmail.api import GmailClient
+from ceo_test_modules.gmail.attachment_text import extract_text_from_file, iter_attachment_manifest_records, load_gmail_message_metadata
 from ceo_test_modules.gmail.attachments import list_attachments_from_normalized_message, sanitize_filename, write_attachment_raw_bytes
 from ceo_test_modules.gmail.body import extract_message_bodies
-from ceo_test_modules.gmail.extract import build_chunks_from_gmail_body_record, iter_jsonl_dicts
+from ceo_test_modules.gmail.extract import build_chunks_from_gmail_attachment_text_record, build_chunks_from_gmail_body_record, iter_jsonl_dicts
 from ceo_test_modules.gmail.ingest import iter_existing_message_ids, load_checkpoint, new_checkpoint, save_checkpoint, append_jsonl
 from ceo_test_modules.gmail.warehouse import search_chunks as gmail_warehouse_search_chunks
 from ceo_test_modules.gmail.warehouse import thread_brief as gmail_warehouse_thread_brief
@@ -47,6 +48,7 @@ from ceo_test_modules.people.store import PeopleStore
 from ceo_test_modules.util.session import ConversationState, load_conversation_state, save_conversation_state
 from ceo_test_modules.util.time import iso_to_utc_z
 from ceo_test_modules.util.trace import JsonlTraceWriter, now_epoch_ms
+from ceo_test_modules.workflows.common import compute_time_window, enforce_test_recipients, format_meeting_time_human, normalize_emails
 
 
 app = typer.Typer(no_args_is_help=True)
@@ -76,6 +78,8 @@ people_app = typer.Typer(no_args_is_help=True)
 app.add_typer(people_app, name="people")
 people_segments_app = typer.Typer(no_args_is_help=True)
 people_app.add_typer(people_segments_app, name="segments")
+workflow_app = typer.Typer(no_args_is_help=True)
+app.add_typer(workflow_app, name="workflow")
 
 
 ConsoleErr = Console(stderr=True)
@@ -1764,6 +1768,405 @@ def gmail_callback(
         session_path=session_path,
         session_reset=session_reset,
     )
+
+
+@dataclass
+class WorkflowContext:
+    profile: str
+    credentials_path: Path
+    gcal_token_path: Path
+    gmail_token_path: Path
+    calendar_id: str
+    gmail_user_id: str
+    time_zone: str
+    format: str
+    json_indent: int
+    trace_path: Path | None
+    yes: bool
+    allow_non_test_recipients: bool
+
+
+@workflow_app.callback()
+def workflow_callback(
+    ctx: typer.Context,
+    profile: str = typer.Option(_env("CEO_WORKFLOW_PROFILE") or _env("CEO_GCAL_PROFILE") or _env("CEO_GMAIL_PROFILE") or "default", "--profile"),
+    credentials_path: Path = typer.Option(
+        Path(_env("CEO_WORKFLOW_CREDENTIALS_PATH") or _env("CEO_GCAL_CREDENTIALS_PATH") or _env("CEO_GMAIL_CREDENTIALS_PATH") or "credentials.json"),
+        "--credentials",
+    ),
+    gcal_token_path: Path | None = typer.Option(None, "--gcal-token-path"),
+    gmail_token_path: Path | None = typer.Option(None, "--gmail-token-path"),
+    calendar_id: str = typer.Option(_env("CEO_WORKFLOW_CALENDAR_ID") or _env("CEO_GCAL_CALENDAR_ID") or "primary", "--calendar-id"),
+    gmail_user_id: str = typer.Option(_env("CEO_WORKFLOW_GMAIL_USER_ID") or _env("CEO_GMAIL_USER_ID") or "me", "--gmail-user-id"),
+    tz: str = typer.Option(_env("CEO_WORKFLOW_TIME_ZONE") or _env("CEO_GCAL_TIME_ZONE") or _env("CEO_GMAIL_TIME_ZONE") or "America/Los_Angeles", "--tz"),
+    format: str | None = typer.Option(None, "--format", help="Output format (default: pretty in TTY, json otherwise)"),
+    json_indent: int = typer.Option(0, "--json-indent", help="Indent JSON output for readability (0 = compact)"),
+    trace: Path | None = typer.Option(None, "--trace"),
+    yes: bool = typer.Option(False, "--yes"),
+    allow_non_test_recipients: bool = typer.Option(
+        False,
+        "--allow-non-test-recipients/--no-allow-non-test-recipients",
+        help="Safety switch: by default, workflows only allow the two test emails (work + personal).",
+    ),
+) -> None:
+    # Workflows should be resilient to older setups that set CEO_GCAL_TOKEN_PATH to legacy `token.json`.
+    # Prefer module-specific token defaults unless the user explicitly overrides via flags/env.
+    gcal_token_path_final = gcal_token_path or Path(
+        _env("CEO_WORKFLOW_GCAL_TOKEN_PATH")
+        or _choose_token_path(profile=profile, preferred=_default_gcal_token_path(profile=profile))
+    )
+    gmail_token_path_final = gmail_token_path or Path(
+        _env("CEO_WORKFLOW_GMAIL_TOKEN_PATH")
+        or _choose_token_path(profile=profile, preferred=_default_gmail_token_path(profile=profile))
+    )
+    format_final = format or ("pretty" if sys.stdout.isatty() else "json")
+    ctx.obj = WorkflowContext(
+        profile=profile,
+        credentials_path=credentials_path,
+        gcal_token_path=gcal_token_path_final,
+        gmail_token_path=gmail_token_path_final,
+        calendar_id=calendar_id,
+        gmail_user_id=gmail_user_id,
+        time_zone=tz,
+        format=format_final,
+        json_indent=json_indent,
+        trace_path=trace,
+        yes=yes,
+        allow_non_test_recipients=bool(allow_non_test_recipients),
+    )
+
+
+@workflow_app.command("schedule-from-email")
+def workflow_schedule_from_email(
+    ctx: typer.Context,
+    thread_id: str = typer.Argument(...),
+    attendee: list[str] = typer.Option(["bryson96790@gmail.com"], "--attendee"),
+    title: str | None = typer.Option(None, "--title"),
+    start: str | None = typer.Option(None, "--start", help="RFC3339 start time (overrides --in-minutes)"),
+    in_minutes: int | None = typer.Option(30, "--in-minutes", help="Schedule relative to now in local time"),
+    duration_minutes: int = typer.Option(15, "--duration-minutes"),
+    notify: str | None = typer.Option("all", "--notify", help="Calendar sendUpdates: all, externalOnly, none"),
+    add_google_meet: bool = typer.Option(True, "--add-google-meet/--no-add-google-meet"),
+    send_email: bool = typer.Option(False, "--send-email/--no-send-email", help="If enabled, send the drafted email after creation"),
+) -> None:
+    """Create a calendar event and a confirmation email draft from a Gmail thread (typed, write-gated)."""
+    c: WorkflowContext = ctx.obj
+    attendees = normalize_emails(attendee)
+    if not attendees:
+        raise typer.BadParameter("--attendee is required")
+    try:
+        enforce_test_recipients(attendees, allow_non_test=c.allow_non_test_recipients)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    window = compute_time_window(time_zone=c.time_zone, start_rfc3339=start, in_minutes=in_minutes, duration_minutes=duration_minutes)
+
+    gmail_scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    gcal_scopes = ["https://www.googleapis.com/auth/calendar"]
+
+    google_api_calls: list[dict[str, Any]] = []
+
+    gmail_creds = load_credentials(scopes=gmail_scopes, credentials_path=c.credentials_path, token_path=c.gmail_token_path)
+    gmail = GmailClient(credentials=gmail_creds, google_api_calls=google_api_calls, user_id=c.gmail_user_id)
+
+    default_headers = ["From", "To", "Cc", "Bcc", "Subject", "Date", "Message-Id", "In-Reply-To", "References"]
+    thread_out = gmail.get_thread(thread_id=thread_id, format="metadata", metadata_headers=default_headers)
+    thread = thread_out.get("thread") if isinstance(thread_out, dict) else None
+    thread2 = thread if isinstance(thread, dict) else {}
+    messages = thread2.get("messages") if isinstance(thread2.get("messages"), list) else []
+    if not messages:
+        raise typer.BadParameter(f"No messages found for thread_id={thread_id}")
+
+    best: dict[str, Any] | None = None
+    best_ms = -1
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        ms = m.get("internal_date_ms") if isinstance(m.get("internal_date_ms"), int) else 0
+        if ms >= best_ms:
+            best_ms = ms
+            best = m
+    best = best or {}
+    hdrs = best.get("headers") if isinstance(best.get("headers"), dict) else {}
+    subj = hdrs.get("subject") if isinstance(hdrs.get("subject"), str) else None
+
+    final_title = (title or subj or "Meeting").strip()
+
+    desc_lines = [
+        "Created by ceo-test-modules workflow: schedule-from-email",
+        f"Source Gmail thread_id: {thread_id}",
+    ]
+    if subj:
+        desc_lines.append(f"Gmail subject: {subj}")
+    description = "\n".join(desc_lines).strip()
+
+    if not _confirm_write(
+        "gcal_create_event",
+        {"summary": final_title, "start_rfc3339": window.start_rfc3339, "end_rfc3339": window.end_rfc3339, "attendees": attendees},
+        yes=c.yes,
+    ):
+        raise typer.Exit(code=2)
+
+    gcal_creds = load_credentials(scopes=gcal_scopes, credentials_path=c.credentials_path, token_path=c.gcal_token_path)
+    gcal = GCalClient(credentials=gcal_creds, google_api_calls=google_api_calls)
+    created = gcal.create_event(
+        calendar_id=c.calendar_id,
+        summary=final_title,
+        start_rfc3339=window.start_rfc3339,
+        end_rfc3339=window.end_rfc3339,
+        time_zone=c.time_zone,
+        description=description,
+        attendees=attendees,
+        add_google_meet=add_google_meet,
+        notify=notify,
+    )
+    created_event = created.get("created_event") if isinstance(created, dict) and isinstance(created.get("created_event"), dict) else {}
+    event_id = created_event.get("id") if isinstance(created_event.get("id"), str) else None
+    meet_link = created_event.get("meet_link") if isinstance(created_event.get("meet_link"), str) else None
+    html_link = created_event.get("html_link") if isinstance(created_event.get("html_link"), str) else None
+
+    human_when = format_meeting_time_human(start_rfc3339=window.start_rfc3339, end_rfc3339=window.end_rfc3339, time_zone=c.time_zone)
+    body_lines = [
+        "Hi Bryson,",
+        "",
+        f"I scheduled: {final_title}",
+        f"When: {human_when}",
+    ]
+    if meet_link:
+        body_lines.append(f"Google Meet: {meet_link}")
+    if html_link:
+        body_lines.append(f"Calendar link: {html_link}")
+    if event_id:
+        body_lines.append(f"Event ID: {event_id}")
+    body_lines.extend(["", "This was created automatically for testing.", ""])
+    body_text = "\n".join(body_lines)
+
+    if not _confirm_write(
+        "gmail_create_draft",
+        {"to": attendees, "subject": f"Meeting scheduled: {final_title}", "thread_id": None},
+        yes=c.yes,
+    ):
+        raise typer.Exit(code=2)
+
+    draft = gmail.create_draft(to=attendees, subject=f"Meeting scheduled: {final_title}", body_text=body_text)
+    draft_id = draft.get("draft_id") if isinstance(draft, dict) and isinstance(draft.get("draft_id"), str) else None
+
+    sent: dict[str, Any] | None = None
+    if send_email and draft_id:
+        if not _confirm_write("gmail_send_draft", {"draft_id": draft_id}, yes=c.yes):
+            raise typer.Exit(code=2)
+        sent = gmail.send_draft(draft_id=draft_id)
+
+    payload = {
+        "ok": True,
+        "intent": "unknown",
+        "time_zone": c.time_zone,
+        "data": {
+            "thread_id": thread_id,
+            "title": final_title,
+            "attendees": attendees,
+            "start": window.start_rfc3339,
+            "end": window.end_rfc3339,
+            "created_event": created_event,
+            "draft_id": draft_id,
+            "sent": sent,
+        },
+        "errors": [],
+    }
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "workflow.schedule-from-email", "thread_id": thread_id},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
+@workflow_app.command("nudge-attendance")
+def workflow_nudge_attendance(
+    ctx: typer.Context,
+    attendee: list[str] = typer.Option(["bryson96790@gmail.com"], "--attendee"),
+    lookahead_days: int = typer.Option(7, "--lookahead-days"),
+    max_events: int = typer.Option(50, "--max-events"),
+    only_needs_action: bool = typer.Option(True, "--only-needs-action/--include-non-accepted"),
+    send_email: bool = typer.Option(False, "--send-email/--no-send-email"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Draft (and optionally send) nudges for upcoming meetings where an attendee hasn't responded."""
+    c: WorkflowContext = ctx.obj
+    targets = normalize_emails(attendee)
+    if not targets:
+        raise typer.BadParameter("--attendee is required")
+    try:
+        enforce_test_recipients(targets, allow_non_test=c.allow_non_test_recipients)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    max_events = max(1, min(int(max_events), 5000))
+    lookahead_days = max(0, min(int(lookahead_days), 3650))
+
+    now_local = dt.datetime.now(tz=ZoneInfo(c.time_zone))
+    time_min = now_local.isoformat()
+    time_max = (now_local + dt.timedelta(days=lookahead_days)).isoformat()
+
+    gmail_scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    gcal_scopes = ["https://www.googleapis.com/auth/calendar"]
+    google_api_calls: list[dict[str, Any]] = []
+
+    gcal_creds = load_credentials(scopes=gcal_scopes, credentials_path=c.credentials_path, token_path=c.gcal_token_path)
+    gcal = GCalClient(credentials=gcal_creds, google_api_calls=google_api_calls)
+
+    page_token: str | None = None
+    events: list[dict[str, Any]] = []
+    while True:
+        out = gcal.list_events(
+            calendar_id=c.calendar_id,
+            time_min_rfc3339=time_min,
+            time_max_rfc3339=time_max,
+            max_results=2500,
+            page_token=page_token,
+        )
+        batch = out.get("events") if isinstance(out, dict) else None
+        if isinstance(batch, list):
+            for e in batch:
+                if isinstance(e, dict):
+                    events.append(e)
+        page_token = out.get("next_page_token") if isinstance(out, dict) and isinstance(out.get("next_page_token"), str) else None
+        if not page_token:
+            break
+        if len(events) >= 10_000:
+            break
+
+    needs: list[dict[str, Any]] = []
+    for e in events:
+        status = e.get("status")
+        if isinstance(status, str) and status.lower() == "cancelled":
+            continue
+        attendees = e.get("attendees")
+        if not isinstance(attendees, list):
+            continue
+        for t in targets:
+            for a in attendees:
+                if not isinstance(a, dict):
+                    continue
+                em = a.get("email")
+                if not isinstance(em, str) or em.lower() != t:
+                    continue
+                rs = a.get("response_status")
+                if only_needs_action and rs not in (None, "needsAction"):
+                    continue
+                if not only_needs_action and rs not in (None, "needsAction", "tentative"):
+                    continue
+                needs.append({"event": e, "attendee": t, "response_status": rs})
+        if len(needs) >= max_events:
+            break
+
+    planned_emails: list[dict[str, Any]] = []
+    for item in needs:
+        e = item["event"]
+        event_id = e.get("id") if isinstance(e.get("id"), str) else ""
+        summary = e.get("summary") if isinstance(e.get("summary"), str) else "Meeting"
+        start_s = e.get("start") if isinstance(e.get("start"), str) else ""
+        end_s = e.get("end") if isinstance(e.get("end"), str) else ""
+        meet_link = e.get("meet_link") if isinstance(e.get("meet_link"), str) else None
+        html_link = e.get("html_link") if isinstance(e.get("html_link"), str) else None
+
+        when_h = ""
+        if start_s and end_s:
+            try:
+                when_h = format_meeting_time_human(start_rfc3339=start_s, end_rfc3339=end_s, time_zone=c.time_zone)
+            except Exception:  # noqa: BLE001
+                when_h = f"{start_s} – {end_s}"
+        subject = f"Please respond: {summary}"
+        body = "\n".join(
+            [
+                "Hi Bryson,",
+                "",
+                "Quick nudge to accept/decline this meeting invite:",
+                f"Title: {summary}",
+                f"When: {when_h}" if when_h else "",
+                f"Google Meet: {meet_link}" if meet_link else "",
+                f"Calendar link: {html_link}" if html_link else "",
+                f"Event ID: {event_id}" if event_id else "",
+                "",
+                "Thanks.",
+                "",
+            ]
+        ).strip() + "\n"
+        planned_emails.append({"to": [item["attendee"]], "subject": subject, "body_text": body, "event_id": event_id})
+
+    if dry_run or not planned_emails:
+        payload = {
+            "ok": True,
+            "intent": "unknown",
+            "time_zone": c.time_zone,
+            "data": {
+                "time_min": time_min,
+                "time_max": time_max,
+                "targets": targets,
+                "matches": needs[:50],
+                "planned_emails": [{"to": e["to"], "subject": e["subject"], "event_id": e["event_id"]} for e in planned_emails[:50]],
+                "dry_run": True,
+            },
+            "errors": [],
+        }
+        _emit_gmail(c.format, payload, json_indent=c.json_indent)
+        return
+
+    gmail_creds = load_credentials(scopes=gmail_scopes, credentials_path=c.credentials_path, token_path=c.gmail_token_path)
+    gmail = GmailClient(credentials=gmail_creds, google_api_calls=google_api_calls, user_id=c.gmail_user_id)
+
+    tool_uses = [{"name": "gmail_create_draft", "input": {"to": e["to"], "subject": e["subject"]}} for e in planned_emails]
+    if not _confirm_write_batch(tool_uses, yes=c.yes):
+        raise typer.Exit(code=2)
+
+    drafts: list[dict[str, Any]] = []
+    for e in planned_emails:
+        d = gmail.create_draft(to=e["to"], subject=e["subject"], body_text=e["body_text"])
+        drafts.append({"event_id": e["event_id"], "draft_id": d.get("draft_id"), "message": d.get("message")})
+
+    sent_results: list[dict[str, Any]] = []
+    if send_email:
+        send_uses = [{"name": "gmail_send_draft", "input": {"draft_id": d.get("draft_id")}} for d in drafts if isinstance(d.get("draft_id"), str)]
+        if send_uses and not _confirm_write_batch(send_uses, yes=c.yes):
+            raise typer.Exit(code=2)
+        for d in drafts:
+            did = d.get("draft_id")
+            if not isinstance(did, str) or not did:
+                continue
+            sent_results.append({"draft_id": did, "sent": gmail.send_draft(draft_id=did)})
+
+    payload = {
+        "ok": True,
+        "intent": "unknown",
+        "time_zone": c.time_zone,
+        "data": {
+            "time_min": time_min,
+            "time_max": time_max,
+            "targets": targets,
+            "match_count": len(needs),
+            "drafts": drafts[:50],
+            "sent": sent_results[:50],
+        },
+        "errors": [],
+    }
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "workflow.nudge-attendance", "targets": targets},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
 
 
 @dataclass
@@ -3499,6 +3902,184 @@ def gmail_attachments_download(
     _emit_gmail(c.format, payload, json_indent=c.json_indent)
 
 
+@gmail_attachments_app.command("extract-text")
+def gmail_attachments_extract_text(
+    ctx: typer.Context,
+    message_id: str = typer.Argument(...),
+    manifest_path: Path | None = typer.Option(None, "--manifest-path", help="attachments_manifest_v1.jsonl (defaults under warehouse)"),
+    messages_path: Path | None = typer.Option(None, "--messages-path", help="messages_metadata_v1.jsonl (defaults under warehouse)"),
+    out: Path | None = typer.Option(None, "--out", help="Output JSONL path for extracted attachment text"),
+    chunks_out: Path | None = typer.Option(None, "--chunks-out", help="Chunks JSONL path to append extracted attachment text chunks"),
+    max_chars: int = typer.Option(200_000, "--max-chars", help="Max extracted characters per attachment"),
+    max_chars_per_chunk: int = typer.Option(4000, "--max-chars-per-chunk"),
+    max_attachments: int = typer.Option(50, "--max-attachments"),
+    dedupe: bool = typer.Option(True, "--dedupe/--no-dedupe"),
+) -> None:
+    """
+    Extract text from *already-downloaded* attachments for a message (deterministic, no network).
+
+    - Reads `attachments_manifest_v1.jsonl` to locate files on disk.
+    - Writes extracted text records to `attachment_text_v1.jsonl`.
+    - Appends derived chunks into `chunks_v2.jsonl` for local search.
+    """
+    c: GmailContext = ctx.obj
+    manifest = manifest_path or _default_gmail_attachments_manifest_path(profile=c.profile)
+    if not manifest.exists():
+        raise typer.BadParameter(f"Attachment manifest not found: {manifest}")
+
+    messages_meta_path = messages_path or _default_gmail_messages_out_path(profile=c.profile)
+    out_path = out or _default_gmail_attachment_text_out_path(profile=c.profile)
+    chunks_path = chunks_out or _default_gmail_chunks_out_path(profile=c.profile)
+
+    max_chars = max(0, min(int(max_chars), 5_000_000))
+    max_chars_per_chunk = max(1, min(int(max_chars_per_chunk), 200_000))
+    max_attachments = max(1, min(int(max_attachments), 10_000))
+
+    msg_meta = load_gmail_message_metadata(messages_path=messages_meta_path, message_id=message_id)
+    thread_id = msg_meta.get("thread_id") if isinstance(msg_meta, dict) and isinstance(msg_meta.get("thread_id"), str) else None
+    headers = msg_meta.get("headers") if isinstance(msg_meta, dict) and isinstance(msg_meta.get("headers"), dict) else {}
+    internal_date_ms = msg_meta.get("internal_date_ms") if isinstance(msg_meta, dict) and isinstance(msg_meta.get("internal_date_ms"), int) else None
+    query = msg_meta.get("query") if isinstance(msg_meta, dict) and isinstance(msg_meta.get("query"), str) else None
+
+    manifest_recs = iter_attachment_manifest_records(manifest_path=manifest, message_id=message_id)
+    candidates: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for r in manifest_recs:
+        sha = r.get("sha256") if isinstance(r.get("sha256"), str) else ""
+        p = r.get("path") if isinstance(r.get("path"), str) else ""
+        if not sha or not p:
+            continue
+        key = (sha, p)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        candidates.append(r)
+        if len(candidates) >= max_attachments:
+            break
+
+    existing_text_ids: set[str] = set()
+    existing_chunk_ids: set[str] = set()
+    if dedupe:
+        existing_text_ids = iter_existing_message_ids(out_path)
+        existing_chunk_ids = iter_existing_message_ids(chunks_path)
+
+    extracted_records: list[dict[str, Any]] = []
+    emitted_chunks: list[dict[str, Any]] = []
+    extracted_summaries: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    skipped_existing = 0
+    chunks_skipped_existing = 0
+
+    for r in candidates:
+        sha256 = r.get("sha256") if isinstance(r.get("sha256"), str) else None
+        path_s = r.get("path") if isinstance(r.get("path"), str) else None
+        if not sha256 or not path_s:
+            continue
+        ap = Path(path_s)
+        mime_type = r.get("mime_type") if isinstance(r.get("mime_type"), str) else None
+
+        extraction = extract_text_from_file(path=ap, mime_type=mime_type, max_chars=max_chars)
+        if not extraction.ok or not isinstance(extraction.text, str) or not extraction.text.strip():
+            skipped.append(
+                {
+                    "sha256": sha256,
+                    "filename": r.get("filename"),
+                    "mime_type": mime_type,
+                    "path": path_s,
+                    "reason": extraction.error or "no_text",
+                }
+            )
+            continue
+
+        rec_id = f"{message_id}:{sha256}"
+        if dedupe and rec_id in existing_text_ids:
+            skipped_existing += 1
+            continue
+
+        rec = {
+            "schema_version": "gmail_attachment_text_v1",
+            "id": rec_id,
+            "fetched_at_ms": now_epoch_ms(),
+            "message_id": message_id,
+            "thread_id": thread_id,
+            "query": query,
+            "internal_date_ms": internal_date_ms,
+            "message_headers": headers,
+            "sha256": sha256,
+            "filename": r.get("filename"),
+            "saved_filename": r.get("saved_filename"),
+            "mime_type": mime_type,
+            "size": r.get("size"),
+            "path": path_s,
+            "extractor": extraction.extractor,
+            "truncated": extraction.truncated,
+            "text": extraction.text,
+            "extraction": extraction.to_dict(),
+            "evidence": [{"kind": "attachment_manifest", "uri": str(manifest), "sha256": sha256, "path": path_s}],
+        }
+        extracted_records.append(rec)
+        existing_text_ids.add(rec_id)
+        extracted_summaries.append(
+            {
+                "id": rec_id,
+                "filename": r.get("filename"),
+                "mime_type": mime_type,
+                "extractor": extraction.extractor,
+                "chars": len(extraction.text),
+                "truncated": extraction.truncated,
+            }
+        )
+
+        chunks = build_chunks_from_gmail_attachment_text_record(rec, max_chars_per_chunk=max_chars_per_chunk)
+        for ch in chunks:
+            cid = ch.get("id")
+            if not isinstance(cid, str) or not cid:
+                continue
+            if dedupe and cid in existing_chunk_ids:
+                chunks_skipped_existing += 1
+                continue
+            ch["fetched_at_ms"] = now_epoch_ms()
+            emitted_chunks.append(ch)
+            existing_chunk_ids.add(cid)
+
+        if len(extracted_records) >= 200:
+            append_jsonl(out_path, extracted_records)
+            extracted_records = []
+        if len(emitted_chunks) >= 2000:
+            append_jsonl(chunks_path, emitted_chunks)
+            emitted_chunks = []
+
+    if extracted_records:
+        append_jsonl(out_path, extracted_records)
+    if emitted_chunks:
+        append_jsonl(chunks_path, emitted_chunks)
+
+    payload = {
+        "ok": True,
+        "intent": "unknown",
+        "time_zone": c.time_zone,
+        "data": {
+            "message_id": message_id,
+            "thread_id": thread_id,
+            "manifest_path": str(manifest),
+            "messages_path": str(messages_meta_path),
+            "out_path": str(out_path),
+            "chunks_out": str(chunks_path),
+            "dedupe": dedupe,
+            "max_chars": max_chars,
+            "max_chars_per_chunk": max_chars_per_chunk,
+            "candidates": len(candidates),
+            "extracted": extracted_summaries[:50],
+            "extracted_count": len(extracted_summaries),
+            "skipped_existing": skipped_existing,
+            "chunks_skipped_existing": chunks_skipped_existing,
+            "skipped": skipped[:50],
+        },
+        "errors": [],
+    }
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+
 def _default_gmail_ingest_out_path(*, profile: str) -> Path:
     return Path(".secrets") / profile / "warehouse" / "gmail" / "messages_metadata_v1.jsonl"
 
@@ -3537,6 +4118,9 @@ def _default_gmail_attachments_dir(*, profile: str, message_id: str) -> Path:
 
 def _default_gmail_attachments_manifest_path(*, profile: str) -> Path:
     return Path(".secrets") / profile / "warehouse" / "gmail" / "attachments_manifest_v1.jsonl"
+
+def _default_gmail_attachment_text_out_path(*, profile: str) -> Path:
+    return Path(".secrets") / profile / "warehouse" / "gmail" / "attachment_text_v1.jsonl"
 
 
 @gmail_ingest_app.command("messages")

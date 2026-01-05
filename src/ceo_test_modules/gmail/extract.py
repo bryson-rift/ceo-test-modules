@@ -166,3 +166,67 @@ def build_chunks_from_gmail_body_record(
             }
         )
     return out
+
+
+def build_chunks_from_gmail_attachment_text_record(
+    record: Mapping[str, Any],
+    *,
+    max_chars_per_chunk: int,
+    extracted_limits: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
+    extracted_limits = extracted_limits or {"emails": 50, "urls": 50, "domains": 50}
+
+    rid = record.get("id")
+    if not isinstance(rid, str) or not rid:
+        return []
+    message_id = record.get("message_id")
+    if not isinstance(message_id, str) or not message_id:
+        return []
+
+    thread_id = record.get("thread_id") if isinstance(record.get("thread_id"), str) else None
+    query = record.get("query") if isinstance(record.get("query"), str) else None
+    internal_date_ms = record.get("internal_date_ms") if isinstance(record.get("internal_date_ms"), int) else None
+    headers = record.get("message_headers") if isinstance(record.get("message_headers"), Mapping) else {}
+
+    text = record.get("text") if isinstance(record.get("text"), str) else ""
+    text = text.strip()
+    if not text:
+        return []
+
+    sha256 = record.get("sha256") if isinstance(record.get("sha256"), str) else None
+    filename = record.get("filename") if isinstance(record.get("filename"), str) else None
+    mime_type = record.get("mime_type") if isinstance(record.get("mime_type"), str) else None
+    path = record.get("path") if isinstance(record.get("path"), str) else None
+
+    chunks = chunk_text(text, max_chars_per_chunk=max_chars_per_chunk)
+    out: list[dict[str, Any]] = []
+    for idx, chunk in enumerate(chunks):
+        chunk_id = f"att:{message_id}:{sha256 or rid}:{idx}"
+        extracted = extract_text_signals(
+            chunk,
+            max_emails=extracted_limits.get("emails", 50),
+            max_urls=extracted_limits.get("urls", 50),
+            max_domains=extracted_limits.get("domains", 50),
+        )
+        out.append(
+            {
+                "schema_version": "gmail_chunk_v2",
+                "id": chunk_id,
+                "message_id": message_id,
+                "thread_id": thread_id,
+                "query": query,
+                "chunk_index": idx,
+                "text_type": "attachment",
+                "text": chunk,
+                "message_headers": dict(headers) if isinstance(headers, Mapping) else {},
+                "internal_date_ms": internal_date_ms,
+                "has_attachments": True,
+                "extracted": extracted,
+                "source_type": "attachment",
+                "attachment_sha256": sha256,
+                "attachment_filename": filename,
+                "attachment_mime_type": mime_type,
+                "attachment_path": path,
+            }
+        )
+    return out

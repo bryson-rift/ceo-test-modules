@@ -103,10 +103,15 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - Thread brief from metadata warehouse (no network): `uv run ceo gmail warehouse thread-brief <thread_id>`
 - List attachments for a message (deterministic): `uv run ceo gmail attachments list <message_id>`
 - Download attachments for a message (deterministic): `uv run ceo gmail attachments download <message_id> --dry-run`
+- Extract attachment text to local JSONL + append searchable chunks (deterministic, no network; requires downloaded attachments): `uv run ceo gmail attachments extract-text <message_id>`
 - Ask (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl ask "summarize unread email from the last 2 days and propose replies"`
 - Chat (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl chat`
 - Default CEO/company preferences: `prompts/gmail_system_append.txt` is appended automatically (if present).
 - Override preferences: `uv run ceo gmail --system-append prompts/gmail_system_append.txt ask "draft a reply to the latest thread about <topic>"`
+
+**Workflows (CLI-first macros)**
+- Schedule-from-email (typed, write-gated): `uv run ceo workflow schedule-from-email <thread_id> --attendee bryson96790@gmail.com --in-minutes 30 --duration-minutes 15`
+- Nudge attendance (typed, write-gated): `uv run ceo workflow nudge-attendance --attendee bryson96790@gmail.com --lookahead-days 7 --only-needs-action`
 
 ### Warehouse (Foundational)
 Goal: ingest historical Gmail/Calendar data deterministically into a local “warehouse” so we can later run extraction + search without bloating the CEO assistant’s context.

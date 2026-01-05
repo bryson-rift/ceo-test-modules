@@ -19,13 +19,14 @@ This scope focuses on proving complex workflows via CLI and later exposing them 
 ## Phase 1: “Executive Assistant” Composed Workflows (CLI-first)
 
 ### A) Schedule-from-email (typed macro)
-Deliver:
-- Deterministic helper: parse a thread into meeting constraints (participants, time window, duration, title candidates).
-- Deterministic helper: create an event draft payload (`gcal_create_event_draft`) without writing.
-- Agent workflow: propose draft → user approves → create event → send confirmation email.
+Implemented (v0):
+- CLI macro: `ceo workflow schedule-from-email <thread_id> ...` (creates an event + confirmation draft; write-gated).
+Next:
+- Add parsing/extraction for meeting constraints directly from the thread (participants, time window).
+- Add “draft plan” output mode before any writes.
 
 CLI target:
-- `ceo workflow schedule-from-email <thread_id> --duration 30m --title "..."`
+- `ceo workflow schedule-from-email <thread_id> --duration-minutes 30 --title "..."`
 
 ### B) Reply-in-thread (deterministic draft builder)
 Deliver:
@@ -36,17 +37,15 @@ CLI target:
 - `ceo gmail drafts reply <thread_id> --body-file reply.md`
 
 ### C) Attendance nudges (calendar → gmail)
-Deliver:
-- Deterministically list events where attendee status is `needsAction` (using calendar event data).
-- Draft + send nudges with write gating.
+Implemented (v0):
+- CLI macro: `ceo workflow nudge-attendance ...` (lists upcoming events + drafts/sends nudges; write-gated).
 
 CLI target:
 - `ceo workflow nudge-attendance --lookahead-days 7 --attendee bryson96790@gmail.com`
 
 ### D) Attachment text extraction (deterministic)
-Deliver:
-- Local extraction for a small set of types (start with `text/plain`, `text/csv`, maybe PDF if dependency is acceptable).
-- Store extracted text to JSONL and chunk it like email bodies.
+Implemented (v0):
+- Local extraction for `text/*` and `application/pdf` into `attachment_text_v1.jsonl` and chunked into `chunks_v2.jsonl`.
 
 CLI target:
 - `ceo gmail attachments extract-text <message_id>`
@@ -76,4 +75,3 @@ Add a small set of prompts that can be swapped by the orchestrator:
 Model guidance:
 - Haiku: routing, short tool loops, summaries.
 - Sonnet/Opus: drafting, multi-thread reasoning, structured extraction proposals.
-

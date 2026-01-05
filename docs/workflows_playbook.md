@@ -69,12 +69,8 @@ Goal: detect meetings where key attendees haven’t accepted and send a nudge em
 Foundational data requirement:
 - Calendar events must include attendees + response status in `events_v1.jsonl`.
 
-Proposed workflow:
-1) Query events with `needsAction` attendees (future deterministic tool):
-   - `gcal_warehouse_events_needing_response(after, before, attendee_email=...)`
-2) For each meeting, draft a nudge email (LLM) referencing:
-   - meeting title, time, meet link, and explicit ask (“please accept/decline”)
-3) Send via Gmail (write-gated).
+Implemented workflow (typed macro):
+- `uv run ceo workflow nudge-attendance --attendee bryson96790@gmail.com --lookahead-days 7 --only-needs-action`
 
 ### 5) Attachment Handling (Download → Extract → Summarize)
 Goal: capture attachment bytes locally, then extract a text representation for later search.
@@ -85,9 +81,8 @@ Deterministic (implemented):
   - Writes bytes under `.secrets/<profile>/warehouse/gmail/attachments/...`
   - Appends a record to `.secrets/<profile>/warehouse/gmail/attachments_manifest_v1.jsonl`
 
-Next (planned):
-- Deterministic extraction for common types (PDF, TXT, CSV) into `attachment_text_v1.jsonl`.
-- Chunk + index extracted text into `chunks_v2.jsonl` (source type `attachment`).
+Implemented:
+- Extract text + append searchable chunks: `uv run ceo gmail attachments extract-text <message_id>`
 
 ### 6) Build a “Project Dossier” (Email + Calendar + People)
 Goal: compile what matters about a project/vendor without reading raw inbox in the CEO assistant’s context.
@@ -113,5 +108,5 @@ Use these to confirm tool stability after changes.
 - Gmail: draft → send → verify reply → mark read → archive.
 - Calendar: create event → patch → verify via list → backfill → search → delete.
 - Attachments: list → download → verify manifest entry exists.
+- Attachment text: extract-text → `warehouse chunks-search` hits PDF text.
 - Warehouse: ingest → extract chunks → `warehouse chunks-search` returns expected rows.
-

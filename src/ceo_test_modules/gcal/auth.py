@@ -24,7 +24,10 @@ def load_credentials(
 ) -> Credentials:
     creds: Credentials | None = None
     if token_path.exists():
-        creds = Credentials.from_authorized_user_file(str(token_path), scopes)
+        # Do not pass `scopes=` here.
+        # If we override scopes on load, google-auth may claim scope coverage that the underlying token does not have,
+        # which can lead to confusing 403 "insufficient_scope" errors.
+        creds = Credentials.from_authorized_user_file(str(token_path))
 
     def has_required_scopes(c: Credentials | None) -> bool:
         if c is None:
