@@ -104,14 +104,20 @@ Goal: a human-testable CLI module (`ceo gmail ...`) that is also usable as a low
 - List attachments for a message (deterministic): `uv run ceo gmail attachments list <message_id>`
 - Download attachments for a message (deterministic): `uv run ceo gmail attachments download <message_id> --dry-run`
 - Extract attachment text to local JSONL + append searchable chunks (deterministic, no network; requires downloaded attachments): `uv run ceo gmail attachments extract-text <message_id>`
+- Reply draft in-thread (deterministic, write-gated): `uv run ceo gmail drafts reply <thread_id> --body-text "..."` (defaults block non-test recipients)
 - Ask (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl ask "summarize unread email from the last 2 days and propose replies"`
 - Chat (LLM): `uv run ceo gmail --trace ./traces/gmail.jsonl chat`
 - Default CEO/company preferences: `prompts/gmail_system_append.txt` is appended automatically (if present).
 - Override preferences: `uv run ceo gmail --system-append prompts/gmail_system_append.txt ask "draft a reply to the latest thread about <topic>"`
 
 **Workflows (CLI-first macros)**
-- Schedule-from-email (typed, write-gated): `uv run ceo workflow schedule-from-email <thread_id> --attendee bryson96790@gmail.com --in-minutes 30 --duration-minutes 15`
-- Nudge attendance (typed, write-gated): `uv run ceo workflow nudge-attendance --attendee bryson96790@gmail.com --lookahead-days 7 --only-needs-action`
+- Schedule-from-email (plans conflict-free slots; typed, write-gated): `uv run ceo workflow schedule-from-email <thread_id> --attendee bryson96790@gmail.com --plan-only`
+- Schedule-from-email (execute): `uv run ceo workflow schedule-from-email <thread_id> --attendee bryson96790@gmail.com --in-minutes 30 --duration-minutes 15 --send-email --yes`
+- Nudge attendance (typed, write-gated + idempotent cooldown): `uv run ceo workflow nudge-attendance --attendee bryson96790@gmail.com --lookahead-days 7 --only-needs-action --cooldown-hours 24`
+
+**Facts (foundational, deterministic)**
+- Gmail facts from chunks: `uv run ceo gmail extract facts .secrets/default/warehouse/gmail/chunks_v2.jsonl`
+- Calendar facts from events: `uv run ceo gcal extract facts .secrets/default/warehouse/gcal/events_v1.jsonl`
 
 ### Warehouse (Foundational)
 Goal: ingest historical Gmail/Calendar data deterministically into a local “warehouse” so we can later run extraction + search without bloating the CEO assistant’s context.

@@ -100,6 +100,11 @@ The CEO assistant should treat these as “macros” composed of MCP tools:
    - `gcal_warehouse_events_search`
    - Synthesis → structured “dossier” object (facts + evidence)
 
+5) **Facts extraction (foundational)**
+   - `gmail_extract_facts` from local `chunks_v2.jsonl`
+   - `gcal_extract_facts` from local `events_v1.jsonl`
+   - Emits append-only `fact_v1` records with evidence pointers (later ingested into memory/graph)
+
 ## Operational Concerns
 
 ### Token & Scope Isolation
@@ -119,4 +124,3 @@ Default retrieval returns:
 - message IDs / thread IDs
 - selective body extracts only when needed
 so higher-level agents don’t balloon context windows.
-

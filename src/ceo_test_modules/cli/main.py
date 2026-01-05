@@ -48,7 +48,14 @@ from ceo_test_modules.people.store import PeopleStore
 from ceo_test_modules.util.session import ConversationState, load_conversation_state, save_conversation_state
 from ceo_test_modules.util.time import iso_to_utc_z
 from ceo_test_modules.util.trace import JsonlTraceWriter, now_epoch_ms
-from ceo_test_modules.workflows.common import compute_time_window, enforce_test_recipients, format_meeting_time_human, normalize_emails
+from ceo_test_modules.workflows.common import enforce_test_recipients, format_meeting_time_human, normalize_emails
+from ceo_test_modules.workflows.llm import extract_meeting_preference
+from ceo_test_modules.workflows.nudge_log import append_nudge_log, should_send_nudge
+from ceo_test_modules.workflows.slots import parse_freebusy_intervals, suggest_slots
+from ceo_test_modules.gmail.reply import build_reply_plan
+from ceo_test_modules.facts.extract_gcal import extract_facts_from_gcal_events
+from ceo_test_modules.facts.extract_gmail import extract_facts_from_gmail_chunks
+from ceo_test_modules.facts.jsonl import append_jsonl as facts_append_jsonl, iter_existing_ids as facts_iter_existing_ids
 
 
 app = typer.Typer(no_args_is_help=True)
@@ -58,6 +65,8 @@ gcal_ingest_app = typer.Typer(no_args_is_help=True)
 gcal_app.add_typer(gcal_ingest_app, name="ingest")
 gcal_warehouse_app = typer.Typer(no_args_is_help=True)
 gcal_app.add_typer(gcal_warehouse_app, name="warehouse")
+gcal_extract_app = typer.Typer(no_args_is_help=True)
+gcal_app.add_typer(gcal_extract_app, name="extract")
 gmail_app = typer.Typer(no_args_is_help=True)
 app.add_typer(gmail_app, name="gmail")
 gmail_labels_app = typer.Typer(no_args_is_help=True)
@@ -1394,6 +1403,15 @@ def _default_session_path(*, profile: str, session: str) -> Path:
 def _default_people_store_path(*, profile: str) -> Path:
     return Path(".secrets") / profile / "people.json"
 
+def _default_facts_dir(*, profile: str) -> Path:
+    return Path(".secrets") / profile / "warehouse" / "facts"
+
+def _default_gmail_facts_out_path(*, profile: str) -> Path:
+    return _default_facts_dir(profile=profile) / "gmail_facts_v1.jsonl"
+
+def _default_gcal_facts_out_path(*, profile: str) -> Path:
+    return _default_facts_dir(profile=profile) / "gcal_facts_v1.jsonl"
+
 
 def _env_bool(name: str) -> bool | None:
     v = os.getenv(name)
@@ -1843,13 +1861,21 @@ def workflow_schedule_from_email(
     attendee: list[str] = typer.Option(["bryson96790@gmail.com"], "--attendee"),
     title: str | None = typer.Option(None, "--title"),
     start: str | None = typer.Option(None, "--start", help="RFC3339 start time (overrides --in-minutes)"),
-    in_minutes: int | None = typer.Option(30, "--in-minutes", help="Schedule relative to now in local time"),
-    duration_minutes: int = typer.Option(15, "--duration-minutes"),
+    in_minutes: int | None = typer.Option(None, "--in-minutes", help="Schedule relative to now in local time"),
+    duration_minutes: int | None = typer.Option(None, "--duration-minutes", help="Meeting duration"),
+    lookahead_days: int = typer.Option(7, "--lookahead-days", help="How far ahead to search for a free slot"),
+    stride_minutes: int = typer.Option(15, "--stride-minutes", help="Slot search stride after conflicts"),
+    max_candidates: int = typer.Option(3, "--max-candidates", help="Number of slot options to propose"),
     notify: str | None = typer.Option("all", "--notify", help="Calendar sendUpdates: all, externalOnly, none"),
     add_google_meet: bool = typer.Option(True, "--add-google-meet/--no-add-google-meet"),
     send_email: bool = typer.Option(False, "--send-email/--no-send-email", help="If enabled, send the drafted email after creation"),
+    confirm_in_thread: bool = typer.Option(False, "--confirm-in-thread/--no-confirm-in-thread", help="If enabled, draft a reply in the source thread instead of a new email"),
+    plan_only: bool = typer.Option(False, "--plan-only", help="Plan only (no writes)"),
+    use_llm: bool = typer.Option(False, "--use-llm/--no-use-llm", help="Use Claude to extract meeting prefs from the email body (best-effort)"),
+    llm_model: str | None = typer.Option(None, "--llm-model", help="Override the Claude model for meeting preference extraction"),
+    llm_prompt: Path | None = typer.Option(None, "--llm-prompt", help="Optional system prompt overlay for the LLM extractor"),
 ) -> None:
-    """Create a calendar event and a confirmation email draft from a Gmail thread (typed, write-gated)."""
+    """Create a calendar event and a confirmation draft from a Gmail thread (typed, write-gated)."""
     c: WorkflowContext = ctx.obj
     attendees = normalize_emails(attendee)
     if not attendees:
@@ -1858,8 +1884,6 @@ def workflow_schedule_from_email(
         enforce_test_recipients(attendees, allow_non_test=c.allow_non_test_recipients)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
-
-    window = compute_time_window(time_zone=c.time_zone, start_rfc3339=start, in_minutes=in_minutes, duration_minutes=duration_minutes)
 
     gmail_scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
     gcal_scopes = ["https://www.googleapis.com/auth/calendar"]
@@ -1887,10 +1911,67 @@ def workflow_schedule_from_email(
             best_ms = ms
             best = m
     best = best or {}
+    latest_message_id = best.get("id") if isinstance(best.get("id"), str) else None
     hdrs = best.get("headers") if isinstance(best.get("headers"), dict) else {}
     subj = hdrs.get("subject") if isinstance(hdrs.get("subject"), str) else None
+    snippet = best.get("snippet") if isinstance(best.get("snippet"), str) else None
 
-    final_title = (title or subj or "Meeting").strip()
+    # Optional: fetch minimal body context for LLM parsing.
+    body_plain = ""
+    if latest_message_id:
+        try:
+            raw = gmail.get_message_raw(message_id=latest_message_id, format="full")
+            body = extract_message_bodies(raw, max_chars=20_000)
+            body_plain = (body.get("plain") if isinstance(body, dict) and isinstance(body.get("plain"), str) else "").strip()
+        except Exception:  # noqa: BLE001
+            body_plain = ""
+
+    pref = None
+    if use_llm:
+        api_key = _env("ANTHROPIC_API_KEY")
+        if api_key:
+            model = llm_model or (_env("CLAUDE_SCHEDULER_MODEL") or _env("CLAUDE_MODEL") or "claude-3-5-haiku-20241022")
+            ctx_text = "\n".join(
+                [
+                    f"thread_id: {thread_id}",
+                    f"subject: {subj or ''}",
+                    f"from: {hdrs.get('from') or ''}",
+                    f"to: {hdrs.get('to') or ''}",
+                    f"date: {hdrs.get('date') or ''}",
+                    f"snippet: {snippet or ''}",
+                    "",
+                    (body_plain or ""),
+                ]
+            ).strip()
+            try:
+                pref = extract_meeting_preference(api_key=api_key, model=model, time_zone=c.time_zone, email_context=ctx_text, prompt_path=llm_prompt)
+            except Exception:  # noqa: BLE001
+                pref = None
+
+    final_title = (title or (pref.title if pref else None) or subj or "Meeting").strip()
+
+    # Determine desired time + duration.
+    duration_final = int(duration_minutes) if isinstance(duration_minutes, int) and duration_minutes > 0 else (pref.duration_minutes if pref and pref.duration_minutes else 15)
+    in_minutes_final = in_minutes
+    if start is None:
+        if in_minutes_final is None:
+            in_minutes_final = pref.in_minutes if pref and pref.in_minutes is not None else 30
+    else:
+        in_minutes_final = None
+
+    # Desired start in local time zone
+    tz = ZoneInfo(c.time_zone)
+    if start:
+        desired_start_dt = dt.datetime.fromisoformat(start.replace("Z", "+00:00"))
+        if desired_start_dt.tzinfo is None:
+            desired_start_dt = desired_start_dt.replace(tzinfo=tz)
+        desired_start_dt = desired_start_dt.astimezone(tz)
+    else:
+        mins = int(in_minutes_final or 0)
+        if mins < 0:
+            raise typer.BadParameter("--in-minutes must be >= 0")
+        desired_start_dt = dt.datetime.now(tz=tz) + dt.timedelta(minutes=mins)
+    desired_start = desired_start_dt.isoformat()
 
     desc_lines = [
         "Created by ceo-test-modules workflow: schedule-from-email",
@@ -1900,20 +1981,58 @@ def workflow_schedule_from_email(
         desc_lines.append(f"Gmail subject: {subj}")
     description = "\n".join(desc_lines).strip()
 
-    if not _confirm_write(
-        "gcal_create_event",
-        {"summary": final_title, "start_rfc3339": window.start_rfc3339, "end_rfc3339": window.end_rfc3339, "attendees": attendees},
-        yes=c.yes,
-    ):
-        raise typer.Exit(code=2)
+    # Suggest conflict-free slots (calendar read).
+    lookahead_days = max(0, min(int(lookahead_days), 3650))
+    stride_minutes = max(1, min(int(stride_minutes), 240))
+    max_candidates = max(1, min(int(max_candidates), 20))
+    fb_time_max = (desired_start_dt + dt.timedelta(days=lookahead_days)).isoformat()
 
     gcal_creds = load_credentials(scopes=gcal_scopes, credentials_path=c.credentials_path, token_path=c.gcal_token_path)
     gcal = GCalClient(credentials=gcal_creds, google_api_calls=google_api_calls)
+    freebusy = gcal.freebusy_query(
+        time_min_rfc3339=desired_start,
+        time_max_rfc3339=fb_time_max,
+        items=[{"id": c.calendar_id}],
+        time_zone=c.time_zone,
+    )
+    busy = parse_freebusy_intervals(freebusy, calendar_id=c.calendar_id, time_zone=c.time_zone)
+    candidates = suggest_slots(
+        desired_start_rfc3339=desired_start,
+        duration_minutes=duration_final,
+        busy=busy,
+        time_zone=c.time_zone,
+        stride_minutes=stride_minutes,
+        max_candidates=max_candidates,
+    )
+    chosen_start, chosen_end = candidates[0]
+
+    plan = {
+        "thread_id": thread_id,
+        "title": final_title,
+        "attendees": attendees,
+        "desired_start": desired_start,
+        "duration_minutes": duration_final,
+        "slot_candidates": [{"start": s, "end": e} for s, e in candidates],
+        "chosen": {"start": chosen_start, "end": chosen_end},
+        "llm_preference": pref.to_dict() if pref else None,
+    }
+
+    if plan_only:
+        payload = {"ok": True, "intent": "unknown", "time_zone": c.time_zone, "data": {"plan": plan}, "errors": []}
+        _emit_gmail(c.format, payload, json_indent=c.json_indent)
+        return
+
+    if not _confirm_write(
+        "gcal_create_event",
+        {"summary": final_title, "start_rfc3339": chosen_start, "end_rfc3339": chosen_end, "attendees": attendees},
+        yes=c.yes,
+    ):
+        raise typer.Exit(code=2)
     created = gcal.create_event(
         calendar_id=c.calendar_id,
         summary=final_title,
-        start_rfc3339=window.start_rfc3339,
-        end_rfc3339=window.end_rfc3339,
+        start_rfc3339=chosen_start,
+        end_rfc3339=chosen_end,
         time_zone=c.time_zone,
         description=description,
         attendees=attendees,
@@ -1925,7 +2044,7 @@ def workflow_schedule_from_email(
     meet_link = created_event.get("meet_link") if isinstance(created_event.get("meet_link"), str) else None
     html_link = created_event.get("html_link") if isinstance(created_event.get("html_link"), str) else None
 
-    human_when = format_meeting_time_human(start_rfc3339=window.start_rfc3339, end_rfc3339=window.end_rfc3339, time_zone=c.time_zone)
+    human_when = format_meeting_time_human(start_rfc3339=chosen_start, end_rfc3339=chosen_end, time_zone=c.time_zone)
     body_lines = [
         "Hi Bryson,",
         "",
@@ -1941,14 +2060,46 @@ def workflow_schedule_from_email(
     body_lines.extend(["", "This was created automatically for testing.", ""])
     body_text = "\n".join(body_lines)
 
+    draft_to = attendees
+    draft_cc: list[str] | None = None
+    draft_thread_id: str | None = None
+    in_reply_to: str | None = None
+    references: list[str] | None = None
+    if confirm_in_thread:
+        plan2 = build_reply_plan(
+            thread_id=thread_id,
+            latest_message_headers=hdrs,
+            self_email=_env("CEO_SELF_EMAIL") or "bryson@carbonrobotics.com",
+            reply_all=False,
+            subject_override=f"Meeting scheduled: {final_title}",
+        )
+        draft_to = plan2.to or attendees
+        draft_cc = plan2.cc or None
+        draft_thread_id = thread_id
+        in_reply_to = plan2.in_reply_to
+        references = plan2.references or None
+
+    try:
+        enforce_test_recipients(draft_to + (draft_cc or []), allow_non_test=c.allow_non_test_recipients)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
     if not _confirm_write(
         "gmail_create_draft",
-        {"to": attendees, "subject": f"Meeting scheduled: {final_title}", "thread_id": None},
+        {"to": draft_to, "cc": draft_cc, "subject": f"Meeting scheduled: {final_title}", "thread_id": draft_thread_id},
         yes=c.yes,
     ):
         raise typer.Exit(code=2)
 
-    draft = gmail.create_draft(to=attendees, subject=f"Meeting scheduled: {final_title}", body_text=body_text)
+    draft = gmail.create_draft(
+        to=draft_to,
+        cc=draft_cc,
+        subject=f"Meeting scheduled: {final_title}",
+        body_text=body_text,
+        thread_id=draft_thread_id,
+        in_reply_to=in_reply_to,
+        references=references,
+    )
     draft_id = draft.get("draft_id") if isinstance(draft, dict) and isinstance(draft.get("draft_id"), str) else None
 
     sent: dict[str, Any] | None = None
@@ -1963,10 +2114,11 @@ def workflow_schedule_from_email(
         "time_zone": c.time_zone,
         "data": {
             "thread_id": thread_id,
+            "plan": plan,
             "title": final_title,
             "attendees": attendees,
-            "start": window.start_rfc3339,
-            "end": window.end_rfc3339,
+            "start": chosen_start,
+            "end": chosen_end,
             "created_event": created_event,
             "draft_id": draft_id,
             "sent": sent,
@@ -1994,6 +2146,8 @@ def workflow_nudge_attendance(
     lookahead_days: int = typer.Option(7, "--lookahead-days"),
     max_events: int = typer.Option(50, "--max-events"),
     only_needs_action: bool = typer.Option(True, "--only-needs-action/--include-non-accepted"),
+    cooldown_hours: int = typer.Option(24, "--cooldown-hours", help="Do not send another nudge for the same event+attendee within this window"),
+    log_path: Path | None = typer.Option(None, "--log-path", help="Append-only JSONL log path for sent nudges"),
     send_email: bool = typer.Option(False, "--send-email/--no-send-email"),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
@@ -2066,10 +2220,19 @@ def workflow_nudge_attendance(
         if len(needs) >= max_events:
             break
 
+    log_path_final = log_path or (Path(".secrets") / c.profile / "warehouse" / "workflows" / "nudge_log_v1.jsonl")
+    cooldown_hours = max(0, min(int(cooldown_hours), 24 * 365))
+
     planned_emails: list[dict[str, Any]] = []
+    skipped_cooldown = 0
     for item in needs:
         e = item["event"]
         event_id = e.get("id") if isinstance(e.get("id"), str) else ""
+        attendee_email = item.get("attendee") if isinstance(item.get("attendee"), str) else ""
+        if event_id and attendee_email:
+            if not should_send_nudge(log_path=log_path_final, event_id=event_id, attendee_email=attendee_email, cooldown_hours=cooldown_hours):
+                skipped_cooldown += 1
+                continue
         summary = e.get("summary") if isinstance(e.get("summary"), str) else "Meeting"
         start_s = e.get("start") if isinstance(e.get("start"), str) else ""
         end_s = e.get("end") if isinstance(e.get("end"), str) else ""
@@ -2098,7 +2261,7 @@ def workflow_nudge_attendance(
                 "",
             ]
         ).strip() + "\n"
-        planned_emails.append({"to": [item["attendee"]], "subject": subject, "body_text": body, "event_id": event_id})
+        planned_emails.append({"to": [attendee_email], "subject": subject, "body_text": body, "event_id": event_id})
 
     if dry_run or not planned_emails:
         payload = {
@@ -2111,7 +2274,12 @@ def workflow_nudge_attendance(
                 "targets": targets,
                 "matches": needs[:50],
                 "planned_emails": [{"to": e["to"], "subject": e["subject"], "event_id": e["event_id"]} for e in planned_emails[:50]],
-                "dry_run": True,
+                "match_count": len(needs),
+                "planned_count": len(planned_emails),
+                "skipped_cooldown": skipped_cooldown,
+                "cooldown_hours": cooldown_hours,
+                "log_path": str(log_path_final),
+                "dry_run": bool(dry_run) or (not planned_emails),
             },
             "errors": [],
         }
@@ -2128,7 +2296,7 @@ def workflow_nudge_attendance(
     drafts: list[dict[str, Any]] = []
     for e in planned_emails:
         d = gmail.create_draft(to=e["to"], subject=e["subject"], body_text=e["body_text"])
-        drafts.append({"event_id": e["event_id"], "draft_id": d.get("draft_id"), "message": d.get("message")})
+        drafts.append({"event_id": e["event_id"], "to": e["to"], "draft_id": d.get("draft_id"), "message": d.get("message")})
 
     sent_results: list[dict[str, Any]] = []
     if send_email:
@@ -2140,6 +2308,11 @@ def workflow_nudge_attendance(
             if not isinstance(did, str) or not did:
                 continue
             sent_results.append({"draft_id": did, "sent": gmail.send_draft(draft_id=did)})
+            eid = d.get("event_id")
+            tos = d.get("to")
+            to0 = tos[0] if isinstance(tos, list) and tos and isinstance(tos[0], str) else None
+            if isinstance(eid, str) and eid and isinstance(to0, str) and to0:
+                append_nudge_log(log_path=log_path_final, event_id=eid, attendee_email=to0)
 
     payload = {
         "ok": True,
@@ -2150,6 +2323,10 @@ def workflow_nudge_attendance(
             "time_max": time_max,
             "targets": targets,
             "match_count": len(needs),
+            "planned_count": len(planned_emails),
+            "skipped_cooldown": skipped_cooldown,
+            "cooldown_hours": cooldown_hours,
+            "log_path": str(log_path_final),
             "drafts": drafts[:50],
             "sent": sent_results[:50],
         },
@@ -3191,6 +3368,65 @@ def gcal_warehouse_events_search(
     payload = {"ok": True, "intent": "list_schedule", "time_zone": c.time_zone, "data": out, "errors": []}
     _emit(c.format, payload, json_indent=c.json_indent)
 
+@gcal_extract_app.command("facts")
+def gcal_extract_facts(
+    ctx: typer.Context,
+    events_path: Path = typer.Argument(..., help="Input JSONL from `ceo gcal ingest events` (events_v1.jsonl)"),
+    out: Path | None = typer.Option(None, "--out", help="Output JSONL path for facts (defaults under .secrets/<profile>/warehouse/facts/...)"),
+    dedupe: bool = typer.Option(True, "--dedupe/--no-dedupe"),
+    max_records: int = typer.Option(250_000, "--max-records"),
+    max_facts: int = typer.Option(1_000_000, "--max-facts"),
+) -> None:
+    """Extract basic meeting facts (events + attendees) from Calendar events JSONL (deterministic, no network)."""
+    c: GcalContext = ctx.obj
+    if not events_path.exists():
+        raise typer.BadParameter(f"Input file not found: {events_path}")
+
+    out_path = out or _default_gcal_facts_out_path(profile=c.profile)
+    max_records = max(1, min(int(max_records), 50_000_000))
+    max_facts = max(1, min(int(max_facts), 50_000_000))
+
+    existing: set[str] = set()
+    if dedupe:
+        existing = facts_iter_existing_ids(out_path)
+
+    emitted = 0
+    buffered: list[dict[str, Any]] = []
+    skipped_existing = 0
+
+    for fact in extract_facts_from_gcal_events(events_path=events_path, max_records=max_records, max_facts=max_facts):
+        if dedupe and fact.id in existing:
+            skipped_existing += 1
+            continue
+        existing.add(fact.id)
+        buffered.append(fact.to_dict())
+        emitted += 1
+        if len(buffered) >= 2000:
+            facts_append_jsonl(out_path, buffered)
+            buffered = []
+        if emitted >= max_facts:
+            break
+
+    if buffered:
+        facts_append_jsonl(out_path, buffered)
+
+    payload = {
+        "ok": True,
+        "intent": "unknown",
+        "time_zone": c.time_zone,
+        "data": {
+            "input_path": str(events_path),
+            "out_path": str(out_path),
+            "dedupe": dedupe,
+            "max_records": max_records,
+            "max_facts": max_facts,
+            "facts_emitted": emitted,
+            "facts_skipped_existing": skipped_existing,
+        },
+        "errors": [],
+    }
+    _emit(c.format, payload, json_indent=c.json_indent)
+
 
 events_app = typer.Typer(no_args_is_help=True)
 gcal_app.add_typer(events_app, name="events")
@@ -3699,6 +3935,117 @@ def gmail_drafts_create(
                 "turn_id": 1,
                 "timestamp_ms": now_epoch_ms(),
                 "user_input": {"command": "gmail.drafts.create", "to": to, "subject": subject},
+                "google_api_calls": google_api_calls,
+                "final_structured_summary": payload,
+            }
+        )
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+@gmail_drafts_app.command("reply")
+def gmail_drafts_reply(
+    ctx: typer.Context,
+    thread_id: str = typer.Argument(...),
+    body_text: str | None = typer.Option(None, "--body-text"),
+    body_file: Path | None = typer.Option(None, "--body-file", help="Read body text from a file"),
+    subject: str | None = typer.Option(None, "--subject", help="Override subject; otherwise uses thread subject"),
+    to: list[str] | None = typer.Option(None, "--to", help="Override recipient(s) instead of inferring from thread"),
+    cc: list[str] | None = typer.Option(None, "--cc"),
+    reply_all: bool = typer.Option(False, "--reply-all/--no-reply-all"),
+    self_email: str = typer.Option(_env("CEO_SELF_EMAIL") or "bryson@carbonrobotics.com", "--self-email"),
+    allow_non_test_recipients: bool = typer.Option(
+        False,
+        "--allow-non-test-recipients/--no-allow-non-test-recipients",
+        help="Safety switch: by default, blocks recipients other than the two test emails.",
+    ),
+) -> None:
+    """Create a reply draft in an existing thread with proper threading headers (deterministic; write-gated)."""
+    c: GmailContext = ctx.obj
+    if body_file is not None:
+        if not body_file.exists():
+            raise typer.BadParameter(f"Body file not found: {body_file}")
+        body_text = body_file.read_text(encoding="utf-8")
+    body_text = (body_text or "").strip()
+    if not body_text:
+        raise typer.BadParameter("Provide --body-text or --body-file")
+
+    scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
+    if c.people_enabled:
+        scopes.append("https://www.googleapis.com/auth/contacts.readonly")
+        if c.people_include_other_contacts:
+            scopes.append("https://www.googleapis.com/auth/contacts.other.readonly")
+    creds = load_credentials(scopes=scopes, credentials_path=c.credentials_path, token_path=c.token_path)
+
+    google_api_calls: list[dict[str, Any]] = []
+    gmail = GmailClient(credentials=creds, google_api_calls=google_api_calls, user_id=c.user_id)
+
+    default_headers = ["From", "To", "Cc", "Bcc", "Subject", "Date", "Message-Id", "In-Reply-To", "References", "Reply-To"]
+    thread_out = gmail.get_thread(thread_id=thread_id, format="metadata", metadata_headers=default_headers)
+    thread = thread_out.get("thread") if isinstance(thread_out, dict) else None
+    thread2 = thread if isinstance(thread, dict) else {}
+    messages = thread2.get("messages") if isinstance(thread2.get("messages"), list) else []
+    if not messages:
+        raise typer.BadParameter(f"No messages found for thread_id={thread_id}")
+
+    latest: dict[str, Any] | None = None
+    latest_ms = -1
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        ms = m.get("internal_date_ms") if isinstance(m.get("internal_date_ms"), int) else 0
+        if ms >= latest_ms:
+            latest_ms = ms
+            latest = m
+    latest = latest or {}
+    hdrs = latest.get("headers") if isinstance(latest.get("headers"), dict) else {}
+
+    plan = build_reply_plan(
+        thread_id=thread_id,
+        latest_message_headers=hdrs,
+        self_email=self_email,
+        reply_all=bool(reply_all),
+        subject_override=subject,
+    )
+
+    to_final = normalize_emails(to if isinstance(to, list) and to else plan.to)
+    cc_final = normalize_emails(cc if isinstance(cc, list) and cc else plan.cc)
+    if not to_final:
+        raise typer.BadParameter("Could not infer recipient; pass --to explicitly")
+    try:
+        enforce_test_recipients(to_final + cc_final, allow_non_test=bool(allow_non_test_recipients))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    if not _confirm_write(
+        "gmail_create_draft",
+        {"to": to_final, "cc": cc_final, "subject": plan.subject, "thread_id": thread_id},
+        yes=c.yes,
+    ):
+        raise typer.BadParameter("Not approved")
+
+    out = gmail.create_draft(
+        to=to_final,
+        cc=cc_final or None,
+        subject=plan.subject,
+        body_text=body_text,
+        thread_id=thread_id,
+        in_reply_to=plan.in_reply_to,
+        references=plan.references or None,
+    )
+
+    payload = {
+        "ok": True,
+        "intent": "draft_email",
+        "time_zone": c.time_zone,
+        "data": {"plan": plan.to_dict(), "draft": out},
+        "errors": [],
+    }
+    if c.trace_path:
+        JsonlTraceWriter(c.trace_path).append(
+            {
+                "conversation_id": str(uuid.uuid4()),
+                "turn_id": 1,
+                "timestamp_ms": now_epoch_ms(),
+                "user_input": {"command": "gmail.drafts.reply", "thread_id": thread_id},
                 "google_api_calls": google_api_calls,
                 "final_structured_summary": payload,
             }
@@ -4568,6 +4915,67 @@ def gmail_extract_chunks(
             "records_scanned": scanned,
             "chunks_emitted": emitted,
             "chunks_skipped_existing": skipped_existing,
+        },
+        "errors": [],
+    }
+    _emit_gmail(c.format, payload, json_indent=c.json_indent)
+
+@gmail_extract_app.command("facts")
+def gmail_extract_facts(
+    ctx: typer.Context,
+    chunks_path: Path = typer.Argument(..., help="Input JSONL from `ceo gmail extract chunks` (typically chunks_v2.jsonl)"),
+    out: Path | None = typer.Option(None, "--out", help="Output JSONL path for facts (defaults under .secrets/<profile>/warehouse/facts/...)"),
+    dedupe: bool = typer.Option(True, "--dedupe/--no-dedupe"),
+    max_records: int = typer.Option(250_000, "--max-records"),
+    max_facts: int = typer.Option(1_000_000, "--max-facts"),
+) -> None:
+    """Extract basic mention facts (emails/urls/domains) from Gmail chunks (deterministic, no network)."""
+    c: GmailContext = ctx.obj
+    if not chunks_path.exists():
+        raise typer.BadParameter(f"Input file not found: {chunks_path}")
+
+    out_path = out or _default_gmail_facts_out_path(profile=c.profile)
+    max_records = max(1, min(int(max_records), 50_000_000))
+    max_facts = max(1, min(int(max_facts), 50_000_000))
+
+    existing: set[str] = set()
+    if dedupe:
+        existing = facts_iter_existing_ids(out_path)
+
+    emitted = 0
+    scanned = 0
+    buffered: list[dict[str, Any]] = []
+    skipped_existing = 0
+
+    for fact in extract_facts_from_gmail_chunks(chunks_path=chunks_path, max_records=max_records, max_facts=max_facts):
+        scanned += 1
+        if dedupe and fact.id in existing:
+            skipped_existing += 1
+            continue
+        existing.add(fact.id)
+        buffered.append(fact.to_dict())
+        emitted += 1
+        if len(buffered) >= 2000:
+            facts_append_jsonl(out_path, buffered)
+            buffered = []
+        if emitted >= max_facts:
+            break
+
+    if buffered:
+        facts_append_jsonl(out_path, buffered)
+
+    payload = {
+        "ok": True,
+        "intent": "unknown",
+        "time_zone": c.time_zone,
+        "data": {
+            "input_path": str(chunks_path),
+            "out_path": str(out_path),
+            "dedupe": dedupe,
+            "max_records": max_records,
+            "max_facts": max_facts,
+            "facts_emitted": emitted,
+            "facts_skipped_existing": skipped_existing,
         },
         "errors": [],
     }

@@ -61,7 +61,8 @@ Deliver:
 - Extraction should be **idempotent** and reference source evidence (`thread_id`, `message_id`, manifest ids).
 
 CLI target:
-- `ceo gmail extract facts .secrets/default/warehouse/gmail/chunks_v2.jsonl --out facts_v1.jsonl`
+- Gmail: `ceo gmail extract facts .secrets/default/warehouse/gmail/chunks_v2.jsonl`
+- Calendar: `ceo gcal extract facts .secrets/default/warehouse/gcal/events_v1.jsonl`
 
 ## Prompt Pack (Role Templates)
 

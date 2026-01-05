@@ -40,6 +40,7 @@ Deterministic grounding:
 
 Drafting (LLM or deterministic):
 - LLM asks for missing fields, produces a draft: `uv run ceo gmail ask "draft a reply to thread <thread_id> confirming we received the message and will respond tomorrow"`
+- Deterministic reply-in-thread draft: `uv run ceo gmail drafts reply <thread_id> --body-text "Thanks — we’ll reply tomorrow."`
 
 Send (write-gated):
 - If the agent created a draft, it should propose a `gmail_send_draft` write action and require confirmation.
@@ -69,8 +70,8 @@ Goal: detect meetings where key attendees haven’t accepted and send a nudge em
 Foundational data requirement:
 - Calendar events must include attendees + response status in `events_v1.jsonl`.
 
-Implemented workflow (typed macro):
-- `uv run ceo workflow nudge-attendance --attendee bryson96790@gmail.com --lookahead-days 7 --only-needs-action`
+Implemented workflow (typed macro, idempotent):
+- `uv run ceo workflow nudge-attendance --attendee bryson96790@gmail.com --lookahead-days 7 --only-needs-action --cooldown-hours 24`
 
 ### 5) Attachment Handling (Download → Extract → Summarize)
 Goal: capture attachment bytes locally, then extract a text representation for later search.
@@ -83,6 +84,10 @@ Deterministic (implemented):
 
 Implemented:
 - Extract text + append searchable chunks: `uv run ceo gmail attachments extract-text <message_id>`
+
+Follow-on:
+- Extract basic mention facts (emails/urls/domains) from chunks: `uv run ceo gmail extract facts .secrets/default/warehouse/gmail/chunks_v2.jsonl`
+- Extract meeting facts from calendar events: `uv run ceo gcal extract facts .secrets/default/warehouse/gcal/events_v1.jsonl`
 
 ### 6) Build a “Project Dossier” (Email + Calendar + People)
 Goal: compile what matters about a project/vendor without reading raw inbox in the CEO assistant’s context.
@@ -109,4 +114,5 @@ Use these to confirm tool stability after changes.
 - Calendar: create event → patch → verify via list → backfill → search → delete.
 - Attachments: list → download → verify manifest entry exists.
 - Attachment text: extract-text → `warehouse chunks-search` hits PDF text.
+- Facts: extract facts → confirms append-only JSONL writes.
 - Warehouse: ingest → extract chunks → `warehouse chunks-search` returns expected rows.
