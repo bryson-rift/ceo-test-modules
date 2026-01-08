@@ -59,6 +59,27 @@ from ceo_test_modules.facts.jsonl import append_jsonl as facts_append_jsonl, ite
 
 
 app = typer.Typer(no_args_is_help=True)
+
+
+@app.callback()
+def app_callback() -> None:
+    """
+    Deterministic Gmail + Google Calendar CLI modules, plus LLM-assisted helpers.
+
+    Quick start (natural language):
+      - Calendar: `ceo gcal ask "what does my calendar look like tomorrow?"`
+      - Email:    `ceo gmail ask "summarize unread email from the last 2 days and propose replies"`
+
+    Deterministic (repeatable testing):
+      - `ceo gcal events list --date 2026-01-05`
+      - `ceo gmail threads search "newer_than:7d is:unread" --max-results 20`
+
+    Tip: module flags come before subcommands:
+      - Good: `ceo gmail --format json threads search "newer_than:7d"`
+      - Bad:  `ceo gmail threads search "newer_than:7d" --format json`
+    """
+    return
+
 gcal_app = typer.Typer(no_args_is_help=True)
 app.add_typer(gcal_app, name="gcal")
 gcal_ingest_app = typer.Typer(no_args_is_help=True)
@@ -89,6 +110,128 @@ people_segments_app = typer.Typer(no_args_is_help=True)
 people_app.add_typer(people_segments_app, name="segments")
 workflow_app = typer.Typer(no_args_is_help=True)
 app.add_typer(workflow_app, name="workflow")
+
+
+@gcal_ingest_app.callback()
+def gcal_ingest_callback() -> None:
+    """
+    Deterministic Calendar ingestion into the local warehouse.
+
+    Examples:
+      - Backfill 2y events: `ceo gcal ingest events --lookback-days 730 --max-events 5000`
+      - Build People signals (no network): `ceo gcal ingest people .secrets/default/warehouse/gcal/events_v1.jsonl`
+    """
+    return
+
+
+@gcal_warehouse_app.callback()
+def gcal_warehouse_callback() -> None:
+    """
+    Query local Calendar warehouse artifacts (no network).
+
+    Examples:
+      - Search by keyword: `ceo gcal warehouse events-search "Project" --after 2025-01-01 --limit 20`
+    """
+    return
+
+
+@gcal_extract_app.callback()
+def gcal_extract_callback() -> None:
+    """
+    Deterministic extractions from Calendar warehouse data (no network).
+
+    Examples:
+      - Facts: `ceo gcal extract facts .secrets/default/warehouse/gcal/events_v1.jsonl`
+    """
+    return
+
+
+@gmail_threads_app.callback()
+def gmail_threads_callback() -> None:
+    """
+    Gmail thread operations.
+
+    Examples:
+      - Search: `ceo gmail threads search "newer_than:7d is:unread" --max-results 20`
+      - Read:   `ceo gmail threads get <thread_id>`
+      - Archive: `ceo gmail --yes threads labels <thread_id> --remove INBOX --remove UNREAD`
+    """
+    return
+
+
+@gmail_drafts_app.callback()
+def gmail_drafts_callback() -> None:
+    """
+    Gmail drafting + sending (write-gated).
+
+    Examples:
+      - Create: `ceo gmail --yes drafts create --to bryson96790@gmail.com --subject "Test" --body-text "Hello..."`
+      - Reply:  `ceo gmail --yes drafts reply <thread_id> --body-text "Thanks — received."`
+      - Send:   `ceo gmail --yes drafts send <draft_id>`
+    """
+    return
+
+
+@gmail_attachments_app.callback()
+def gmail_attachments_callback() -> None:
+    """
+    Gmail attachment tooling.
+
+    Examples:
+      - List: `ceo gmail attachments list <message_id>`
+      - Download: `ceo gmail attachments download <message_id>`
+      - Extract text (local): `ceo gmail attachments extract-text <message_id>`
+    """
+    return
+
+
+@gmail_ingest_app.callback()
+def gmail_ingest_callback() -> None:
+    """
+    Deterministic Gmail ingestion into the local warehouse.
+
+    Examples:
+      - Metadata (ids): `ceo gmail ingest messages "newer_than:730d" --max-messages 5000`
+      - Bodies: `ceo gmail ingest bodies "newer_than:730d" --max-messages 2000 --max-chars 50000`
+    """
+    return
+
+
+@gmail_extract_app.callback()
+def gmail_extract_callback() -> None:
+    """
+    Deterministic extractions from Gmail warehouse data (no network).
+
+    Examples:
+      - Chunk bodies: `ceo gmail extract chunks .secrets/default/warehouse/gmail/message_bodies_v1.jsonl`
+      - Facts: `ceo gmail extract facts .secrets/default/warehouse/gmail/chunks_v2.jsonl`
+    """
+    return
+
+
+@gmail_warehouse_app.callback()
+def gmail_warehouse_callback() -> None:
+    """
+    Query local Gmail warehouse artifacts (no network).
+
+    Examples:
+      - Search chunks: `ceo gmail warehouse chunks-search "vendor" --after 2025-01-01 --limit 20`
+      - Thread brief:  `ceo gmail warehouse thread-brief <thread_id>`
+      - Top threads:   `ceo gmail warehouse threads-summary --after 2025-01-01 --limit 50`
+    """
+    return
+
+
+@people_segments_app.callback()
+def people_segments_callback() -> None:
+    """
+    Simple contact segments built from local signals.
+
+    Examples:
+      - Summary: `ceo people segments summary --domain carbonrobotics.com`
+      - Members: `ceo people segments members carbon_employees --domain carbonrobotics.com --limit 50`
+    """
+    return
 
 
 ConsoleErr = Console(stderr=True)
@@ -1652,6 +1795,23 @@ def gcal_callback(
     ),
     session_reset: bool = typer.Option(False, "--session-reset", help="Reset session state before running."),
 ) -> None:
+    """
+    Google Calendar module.
+
+    Natural language (recommended for “this afternoon / next Friday / tomorrow”):
+      - `ceo gcal ask "what does my calendar look like this afternoon?"`
+      - `ceo gcal ask "do i have anything next friday?"`
+      - `ceo gcal ask "create a 15 minute meeting in 30 minutes with Bryson Corey using his personal email"`
+
+    Deterministic calendar CRUD:
+      - List:   `ceo gcal events list --date 2026-01-05`
+      - Create: `ceo gcal --yes events create --summary "Test" --start 2026-01-05T11:00:00-08:00 --end 2026-01-05T11:15:00-08:00 --attendee bryson96790@gmail.com --add-google-meet`
+      - Patch:  `ceo gcal --yes events patch --id <event_id> --set summary="New title"`
+      - Delete: `ceo gcal --yes events delete --id <event_id> --notify all`
+
+    Troubleshooting:
+      - Add traces: `ceo gcal --trace ./traces/gcal.jsonl ask "..."` (writes require `--yes` or confirmation)
+    """
     token_path_final = token_path or Path(
         _env("CEO_GCAL_TOKEN_PATH") or _choose_token_path(profile=profile, preferred=_default_gcal_token_path(profile=profile))
     )
@@ -1758,6 +1918,26 @@ def gmail_callback(
     ),
     session_reset: bool = typer.Option(False, "--session-reset", help="Reset session state before running."),
 ) -> None:
+    """
+    Gmail module.
+
+    Natural language:
+      - `ceo gmail ask "summarize unread email from the last 2 days and propose replies"`
+      - `ceo gmail ask "draft a reply to the latest thread about <topic>"`
+
+    Deterministic:
+      - Search unread: `ceo gmail threads search "newer_than:7d is:unread" --max-results 20`
+      - Inspect:       `ceo gmail threads get <thread_id>`
+      - Mark read/archive: `ceo gmail --yes threads labels <thread_id> --remove UNREAD --remove INBOX`
+      - Draft + send:
+        - `ceo gmail --yes drafts create --to bryson96790@gmail.com --subject "Test" --body-text "Hello..."`
+        - `ceo gmail --yes drafts send <draft_id>`
+
+    Attachments:
+      - Download: `ceo gmail attachments download <message_id>`
+      - Extract text (local): `ceo gmail attachments extract-text <message_id>`
+      - Search locally: `ceo gmail warehouse chunks-search "Invoice" --has-attachments --limit 20`
+    """
     token_path_final = token_path or Path(
         _env("CEO_GMAIL_TOKEN_PATH")
         or _env("CEO_GCAL_TOKEN_PATH")
@@ -1827,6 +2007,18 @@ def workflow_callback(
         help="Safety switch: by default, workflows only allow the two test emails (work + personal).",
     ),
 ) -> None:
+    """
+    Cross-module workflows (Gmail + Calendar).
+
+    These are “macros” that behave like a CEO assistant would, but are still CLI-first and write-gated.
+
+    Schedule-from-email (plan first):
+      - `ceo workflow schedule-from-email <thread_id> --attendee bryson96790@gmail.com --plan-only`
+      - Execute: `ceo workflow --yes schedule-from-email <thread_id> --attendee bryson96790@gmail.com --send-email`
+
+    Nudge attendance (idempotent via cooldown log):
+      - `ceo workflow --yes nudge-attendance --attendee bryson96790@gmail.com --only-needs-action --cooldown-hours 24 --send-email`
+    """
     # Workflows should be resilient to older setups that set CEO_GCAL_TOKEN_PATH to legacy `token.json`.
     # Prefer module-specific token defaults unless the user explicitly overrides via flags/env.
     gcal_token_path_final = gcal_token_path or Path(
@@ -2376,6 +2568,17 @@ def people_callback(
         help="If enabled (default), consent includes Calendar scope too so the same token works for gcal + people.",
     ),
 ) -> None:
+    """
+    Google People + local PeopleStore (contacts cache).
+
+    Typical flow:
+      - Sync contacts: `ceo people sync --trace ./traces/people_sync.jsonl`
+      - Search:        `ceo people search "Bryson Corey"`
+
+    Then use the resolved email in Calendar/Gmail commands:
+      - `ceo gcal ask "schedule a meeting with <name>"`
+      - `ceo gcal events create --attendee <email> ...`
+    """
     token_path_final = token_path or Path(
         _env("CEO_GCAL_TOKEN_PATH") or _choose_token_path(profile=profile, preferred=_default_gcal_token_path(profile=profile))
     )
@@ -3377,7 +3580,12 @@ def gcal_extract_facts(
     max_records: int = typer.Option(250_000, "--max-records"),
     max_facts: int = typer.Option(1_000_000, "--max-facts"),
 ) -> None:
-    """Extract basic meeting facts (events + attendees) from Calendar events JSONL (deterministic, no network)."""
+    """
+    Extract basic meeting facts (events + attendees) from Calendar events JSONL (deterministic, no network).
+
+    Example:
+      - `ceo gcal extract facts .secrets/default/warehouse/gcal/events_v1.jsonl`
+    """
     c: GcalContext = ctx.obj
     if not events_path.exists():
         raise typer.BadParameter(f"Input file not found: {events_path}")
@@ -3441,6 +3649,13 @@ def events_list(
     q: str | None = typer.Option(None, "--q"),
     max_results: int | None = typer.Option(None, "--max-results"),
 ) -> None:
+    """
+    List events in a time window (deterministic).
+
+    Examples:
+      - Today: `ceo gcal events list --date 2026-01-05`
+      - This afternoon: `ceo gcal events list --time-min 2026-01-05T12:00:00-08:00 --time-max 2026-01-05T18:00:00-08:00`
+    """
     c: GcalContext = ctx.obj
     if date:
         time_min, time_max = _rfc3339_for_date(date_s=date, time_zone=c.time_zone)
@@ -3478,6 +3693,12 @@ def events_list(
 
 @events_app.command("get")
 def events_get(ctx: typer.Context, id: str = typer.Option(..., "--id")) -> None:
+    """
+    Get a single event by id (deterministic).
+
+    Example:
+      - `ceo gcal events get --id <event_id>`
+    """
     c: GcalContext = ctx.obj
     google_api_calls: list[dict[str, Any]] = []
     creds = load_credentials(
@@ -3535,6 +3756,12 @@ def events_create(
     notify: str | None = typer.Option(None, "--notify"),
     add_google_meet: bool = typer.Option(False, "--add-google-meet"),
 ) -> None:
+    """
+    Create a calendar event (deterministic, write-gated).
+
+    Example:
+      - `ceo gcal --yes events create --summary "Test Meeting" --start 2026-01-05T11:00:00-08:00 --end 2026-01-05T11:15:00-08:00 --attendee bryson96790@gmail.com --add-google-meet`
+    """
     c: GcalContext = ctx.obj
     if not _confirm_write("gcal_create_event", {"summary": summary, "start": start, "end": end}, yes=c.yes):
         raise typer.Exit(code=2)
@@ -3578,6 +3805,14 @@ def events_patch(
     set_values: list[str] = typer.Option(..., "--set"),
     notify: str | None = typer.Option(None, "--notify"),
 ) -> None:
+    """
+    Patch (update) an event by id (deterministic, write-gated).
+
+    Examples:
+      - Change title: `ceo gcal --yes events patch --id <event_id> --set summary="New title"`
+      - Change times:
+        `ceo gcal --yes events patch --id <event_id> --set start.dateTime=2026-01-05T12:00:00-08:00 --set end.dateTime=2026-01-05T12:15:00-08:00`
+    """
     c: GcalContext = ctx.obj
     patch = _parse_setters(set_values)
     if not _confirm_write("gcal_patch_event", {"event_id": id, "patch": patch}, yes=c.yes):
@@ -3612,6 +3847,12 @@ def events_delete(
     id: str = typer.Option(..., "--id"),
     notify: str | None = typer.Option(None, "--notify"),
 ) -> None:
+    """
+    Delete an event by id (deterministic, write-gated).
+
+    Example:
+      - `ceo gcal --yes events delete --id <event_id> --notify all`
+    """
     c: GcalContext = ctx.obj
     if not _confirm_write("gcal_delete_event", {"event_id": id}, yes=c.yes):
         raise typer.Exit(code=2)
@@ -3764,7 +4005,13 @@ def gmail_threads_search(
     query: str = typer.Argument(..., help="Gmail query, e.g. 'newer_than:7d is:unread'"),
     max_results: int = typer.Option(20, "--max-results"),
 ) -> None:
-    """Search Gmail threads (deterministic)."""
+    """
+    Search Gmail threads (deterministic).
+
+    Examples:
+      - Unread last 7d: `ceo gmail threads search "newer_than:7d is:unread" --max-results 20`
+      - From a domain:  `ceo gmail threads search "from:@enterprise.com newer_than:30d" --max-results 20`
+    """
     c: GmailContext = ctx.obj
     scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
     if c.people_enabled:
@@ -3792,7 +4039,12 @@ def gmail_threads_search(
 
 @gmail_threads_app.command("get")
 def gmail_threads_get(ctx: typer.Context, thread_id: str = typer.Argument(...)) -> None:
-    """Fetch a Gmail thread (deterministic)."""
+    """
+    Fetch a Gmail thread (deterministic).
+
+    Example:
+      - `ceo gmail threads get <thread_id>`
+    """
     c: GmailContext = ctx.obj
     scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
     if c.people_enabled:
@@ -3820,7 +4072,12 @@ def gmail_threads_get(ctx: typer.Context, thread_id: str = typer.Argument(...)) 
 
 @gmail_threads_app.command("trash")
 def gmail_threads_trash(ctx: typer.Context, thread_id: str = typer.Argument(...)) -> None:
-    """Move a Gmail thread to trash (deterministic; requires confirmation unless --yes)."""
+    """
+    Move a Gmail thread to trash (deterministic, write-gated).
+
+    Example:
+      - `ceo gmail --yes threads trash <thread_id>`
+    """
     c: GmailContext = ctx.obj
     if not _confirm_write("gmail_trash_thread", {"thread_id": thread_id}, yes=c.yes):
         raise typer.BadParameter("Not approved")
@@ -3855,7 +4112,14 @@ def gmail_threads_labels(
     add: list[str] = typer.Option(None, "--add", help="Label IDs to add (e.g., STARRED)"),
     remove: list[str] = typer.Option(None, "--remove", help="Label IDs to remove (e.g., UNREAD, INBOX)"),
 ) -> None:
-    """Modify labels on a thread (deterministic; requires --yes for non-interactive)."""
+    """
+    Modify labels on a thread (deterministic, write-gated).
+
+    Examples:
+      - Mark read: `ceo gmail --yes threads labels <thread_id> --remove UNREAD`
+      - Archive:   `ceo gmail --yes threads labels <thread_id> --remove INBOX`
+      - Star:      `ceo gmail --yes threads labels <thread_id> --add STARRED`
+    """
     c: GmailContext = ctx.obj
     if not _confirm_write("gmail_modify_thread_labels", {"thread_id": thread_id, "add": add, "remove": remove}, yes=c.yes):
         raise typer.BadParameter("Not approved")
@@ -3898,7 +4162,12 @@ def gmail_drafts_create(
     in_reply_to: str | None = typer.Option(None, "--in-reply-to"),
     references: list[str] = typer.Option(None, "--references"),
 ) -> None:
-    """Create a Gmail draft (deterministic; no send). Requires --yes for non-interactive."""
+    """
+    Create a Gmail draft (deterministic, write-gated).
+
+    Example:
+      - `ceo gmail --yes drafts create --to bryson96790@gmail.com --subject "Test" --body-text "Hello..."`
+    """
     c: GmailContext = ctx.obj
     if not _confirm_write(
         "gmail_create_draft",
@@ -3958,7 +4227,16 @@ def gmail_drafts_reply(
         help="Safety switch: by default, blocks recipients other than the two test emails.",
     ),
 ) -> None:
-    """Create a reply draft in an existing thread with proper threading headers (deterministic; write-gated)."""
+    """
+    Create a reply draft in an existing thread with correct threading headers (deterministic, write-gated).
+
+    Examples:
+      - Simple reply: `ceo gmail --yes drafts reply <thread_id> --body-text "Thanks — received."`
+      - Reply-all (still write-gated): `ceo gmail --yes drafts reply <thread_id> --reply-all --body-text "Thanks all."`
+
+    Safety:
+      - By default, blocks recipients other than the two test emails; override with `--allow-non-test-recipients`.
+    """
     c: GmailContext = ctx.obj
     if body_file is not None:
         if not body_file.exists():
@@ -4055,7 +4333,12 @@ def gmail_drafts_reply(
 
 @gmail_drafts_app.command("send")
 def gmail_drafts_send(ctx: typer.Context, draft_id: str = typer.Argument(...)) -> None:
-    """Send a Gmail draft (deterministic). Requires --yes for non-interactive."""
+    """
+    Send a Gmail draft (deterministic, write-gated).
+
+    Example:
+      - `ceo gmail --yes drafts send <draft_id>`
+    """
     c: GmailContext = ctx.obj
     if not _confirm_write("gmail_send_draft", {"draft_id": draft_id}, yes=c.yes):
         raise typer.BadParameter("Not approved")
@@ -4087,7 +4370,12 @@ def gmail_drafts_send(ctx: typer.Context, draft_id: str = typer.Argument(...)) -
 
 @gmail_attachments_app.command("list")
 def gmail_attachments_list(ctx: typer.Context, message_id: str = typer.Argument(...)) -> None:
-    """List attachments for a Gmail message (deterministic)."""
+    """
+    List attachments on a Gmail message (deterministic).
+
+    Example:
+      - `ceo gmail attachments list <message_id>`
+    """
     c: GmailContext = ctx.obj
     scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
     if c.people_enabled:
@@ -4134,7 +4422,13 @@ def gmail_attachments_download(
     overwrite: bool = typer.Option(False, "--overwrite/--no-overwrite"),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
-    """Download attachments for a message into the local warehouse (deterministic)."""
+    """
+    Download attachments for a message into the local warehouse (deterministic).
+
+    Examples:
+      - Dry-run: `ceo gmail attachments download <message_id> --dry-run`
+      - Download: `ceo gmail attachments download <message_id>`
+    """
     c: GmailContext = ctx.obj
     scopes = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send"]
     if c.people_enabled:
@@ -4264,6 +4558,11 @@ def gmail_attachments_extract_text(
 ) -> None:
     """
     Extract text from *already-downloaded* attachments for a message (deterministic, no network).
+
+    Typical flow:
+      - `ceo gmail attachments download <message_id>`
+      - `ceo gmail attachments extract-text <message_id>`
+      - `ceo gmail warehouse chunks-search "keyword" --has-attachments --limit 20`
 
     - Reads `attachments_manifest_v1.jsonl` to locate files on disk.
     - Writes extracted text records to `attachment_text_v1.jsonl`.
@@ -4929,7 +5228,12 @@ def gmail_extract_facts(
     max_records: int = typer.Option(250_000, "--max-records"),
     max_facts: int = typer.Option(1_000_000, "--max-facts"),
 ) -> None:
-    """Extract basic mention facts (emails/urls/domains) from Gmail chunks (deterministic, no network)."""
+    """
+    Extract basic mention facts (emails/urls/domains) from Gmail chunks (deterministic, no network).
+
+    Example:
+      - `ceo gmail extract facts .secrets/default/warehouse/gmail/chunks_v2.jsonl`
+    """
     c: GmailContext = ctx.obj
     if not chunks_path.exists():
         raise typer.BadParameter(f"Input file not found: {chunks_path}")
