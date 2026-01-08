@@ -4,6 +4,7 @@ Deterministic Google Calendar + Gmail CLI agents (typed tools + Claude tool-use)
 
 ## Docs
 
+- CLI guide (human-friendly): `docs/cli_guide.md`
 - Workflows playbook (how to operate + test): `docs/workflows_playbook.md`
 - Workflow build scope (what to build next): `docs/workflow_scope.md`
 - MCP/tooling design (how the CEO assistant should call modules): `docs/mcp_tooling_design.md`
